@@ -9,6 +9,7 @@ import Vision
 enum DevTool: String, CaseIterable, Identifiable, Codable {
     case json
     case jsonPHP
+    case header
     case base64
     case url
     case timestamp
@@ -26,6 +27,7 @@ enum DevTool: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .json: "JSON 美化"
         case .jsonPHP: "JSON 转 PHP"
+        case .header: "Header 格式化"
         case .base64: "Base64"
         case .url: "URL 编码"
         case .timestamp: "时间戳"
@@ -43,6 +45,7 @@ enum DevTool: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .json: "curlybraces"
         case .jsonPHP: "arrow.left.arrow.right"
+        case .header: "list.dash.header.rectangle"
         case .base64: "doc.badge.gearshape"
         case .url: "link"
         case .timestamp: "clock"
@@ -57,7 +60,7 @@ enum DevTool: String, CaseIterable, Identifiable, Codable {
     }
 
     /// 面板左侧导航的默认顺序
-    static let defaultOrder: [DevTool] = [.json, .jsonPHP, .base64, .url, .timestamp, .uuid, .html, .hash, .qr, .picker, .password, .notepad]
+    static let defaultOrder: [DevTool] = [.json, .jsonPHP, .header, .base64, .url, .timestamp, .uuid, .html, .hash, .qr, .picker, .password, .notepad]
 }
 
 enum DevToolboxCore {
@@ -182,6 +185,119 @@ enum DevToolboxCore {
         }
         if CFNumberIsFloatType(number) { return "\(number.doubleValue)" }
         return number.stringValue
+    }
+
+    // MARK: - HTTP Header
+
+    /// 解析浏览器 F12 复制的请求头，自动识别两种格式：
+    /// 1. Chrome 面板直接复制：名、值各占一行交替出现（名字一般小写）
+    /// 2. 原始格式（查看源代码 / raw）：每行 Name: value
+    /// 空行忽略；原始格式开头的请求行/状态行（GET /x HTTP/1.1、HTTP/2 200）跳过。
+    /// 名字不是合法 header token 时返回 nil（说明粘进来的不是请求头）。
+    static func parseHeaders(_ input: String) -> [(name: String, value: String)]? {
+        var raw = input.components(separatedBy: .newlines)
+        // Chrome 会在末尾追加「已解码：」+ 协议缓冲区内容（英文 «Decoded:»），整段不是请求头，从这行起全部丢弃
+        if let cut = raw.firstIndex(where: isAnnotationLine) { raw = Array(raw[..<cut]) }
+        let lines = raw
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !isHTTPStartLine($0) }
+        guard !lines.isEmpty else { return nil }
+
+        // 每行都是 Name: value → 原始格式。
+        // 交替格式里名字行不含冒号（伪头 :authority 也只有开头一个冒号），不会被误判；
+        // 反过来值行 https://… 虽能拆出冒号，但只要有一行名字行就不满足「全部」。
+        let colonPairs = lines.map(splitHeaderLine)
+        if colonPairs.allSatisfy({ $0 != nil }) { return colonPairs.compactMap { $0 } }
+
+        // 交替格式：奇数行（空值头被当空行丢掉时）最后一个名字给空值
+        var pairs: [(name: String, value: String)] = []
+        var index = 0
+        while index < lines.count {
+            var name = lines[index]
+            if name.hasSuffix(":") { name.removeLast() }   // 兼容「名字:」单独一行
+            // 认不出的行（尾部注释、粘连的说明文字）就地收尾，已识别的头照常输出
+            guard isHeaderToken(name) else { break }
+            let value = index + 1 < lines.count ? lines[index + 1] : ""
+            pairs.append((name, value))
+            index += 2
+        }
+        return pairs.isEmpty ? nil : pairs
+    }
+
+    /// 「已解码：」这类注释行：全角冒号结尾，或英文的 Decoded:
+    private static func isAnnotationLine(_ line: String) -> Bool {
+        let text = line.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return false }
+        return text.hasSuffix("：") || text.range(of: #"^(?i:decoded)\s*:\s*$"#, options: .regularExpression) != nil
+    }
+
+    /// 转 JSON 对象（保持输入顺序，4 空格缩进）。
+    /// JSON 键不能重复：同名头（不区分大小写）合并，Cookie 用 "; "，其它按 RFC 9110 用 ", "。
+    static func headersToJSON(_ input: String) -> String? {
+        guard let parsed = parseHeaders(input) else { return nil }
+        let pairs = parsed.filter { !isExcludedHeader($0.name) }
+        var keys: [String] = []
+        var merged: [String: (name: String, value: String)] = [:]
+        for pair in pairs {
+            let key = pair.name.lowercased()
+            if let existing = merged[key] {
+                let separator = key == "cookie" ? "; " : ", "
+                merged[key] = (existing.name, existing.value + separator + pair.value)
+            } else {
+                keys.append(key)
+                merged[key] = pair
+            }
+        }
+        let lines = keys.compactMap { merged[$0] }.map { "    \(jsonQuote($0.name)): \(jsonQuote($0.value))" }
+        return "{\n" + lines.joined(separator: ",\n") + "\n}"
+    }
+
+    /// 转字符串数组：每项 "Name: value"，同名头不合并（原样逐条保留）。
+    /// 输出是合法 JSON 数组，也能直接贴进 PHP 当 CURLOPT_HTTPHEADER 用。
+    static func headersToLines(_ input: String) -> String? {
+        guard let pairs = parseHeaders(input)?.filter({ !isExcludedHeader($0.name) }) else { return nil }
+        let lines = pairs.map { "    " + jsonQuote("\($0.name): \($0.value)") }
+        return "[\n" + lines.joined(separator: ",\n") + "\n]"
+    }
+
+    /// 输出默认剔除：
+    /// - content-length：长度随实际请求体变化，重放旧值必然不一致
+    /// - connection：逐跳头（hop-by-hop），不该转发给下一跳
+    /// - :authority / :method / :path / :scheme：Chrome 粘贴带上来的 HTTP/2 伪头，
+    ///   请求方法、路径、Host 由实际请求给定，作为普通 header 发出去反而会被服务端拒绝
+    /// 解析本身保留全部字段（parseHeaders 不丢东西），只在两种输出里过滤。
+    static let excludedHeaders: Set<String> = ["content-length", "connection"]
+
+    private static func isExcludedHeader(_ name: String) -> Bool {
+        let key = name.lowercased()
+        return key.hasPrefix(":") || excludedHeaders.contains(key)
+    }
+
+    /// RFC 9110 token（允许 HTTP/2 伪头的前导冒号，如 :authority）
+    private static func isHeaderToken(_ text: String) -> Bool {
+        text.range(of: #"^:?[!#$%&'*+.^_`|~0-9A-Za-z-]+$"#, options: .regularExpression) != nil
+    }
+
+    /// "Name: value" → (Name, value)；名字非法或没有冒号返回 nil
+    private static func splitHeaderLine(_ line: String) -> (name: String, value: String)? {
+        let body = line.hasPrefix(":") ? line.dropFirst() : Substring(line)
+        guard let colon = body.firstIndex(of: ":") else { return nil }
+        let name = String(line[line.startIndex..<colon])
+        guard isHeaderToken(name) else { return nil }
+        let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        return (name, value)
+    }
+
+    /// 请求行 GET /path HTTP/1.1 或状态行 HTTP/1.1 200 OK
+    private static func isHTTPStartLine(_ line: String) -> Bool {
+        line.range(of: #"^([A-Z]+ \S+ HTTP/\d(\.\d)?|HTTP/\d(\.\d)? \d{3}.*)$"#, options: .regularExpression) != nil
+    }
+
+    /// JSON 字符串字面量（不转义 /，不然 */* 会变成 *\/*）
+    private static func jsonQuote(_ text: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: text, options: [.fragmentsAllowed, .withoutEscapingSlashes]),
+              let quoted = String(data: data, encoding: .utf8) else { return "\"\(text)\"" }
+        return quoted
     }
 
     // MARK: - Base64

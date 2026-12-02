@@ -465,10 +465,149 @@ func runNotepadProbe() {
     }
 }
 
+/// Header 格式化：两种复制格式识别、两种输出、边界情况、面板渲染
+@MainActor
+func runHeaderProbe() {
+    print("\nHeader 格式化")
+    func lines(_ items: [String]) -> String { items.joined(separator: "\n") }
+
+    // 格式 1：Chrome 面板直接复制（名、值分行，值里含 https:// 冒号）
+    let chrome = lines([
+        "accept", "*/*",
+        "connection", "keep-alive",
+        "content-length", "1234",
+        "cookie", "_ga=GA1.1.1; PHPSESSID=abc",
+        "referer", "https://manage.example.com/manage_customer/khlist",
+        "sec-ch-ua", #""Chromium";v="158", "Not.A/Brand";v="24""#,
+        "sec-ch-ua-mobile", "?0",
+        "x-requested-with", "XMLHttpRequest",
+    ])
+    // 格式 2：原始格式（带空行和首尾空白）
+    let raw = lines([
+        "", "Accept: */*",
+        "Connection: keep-alive",
+        "Content-Length: 1234",
+        "Cookie: _ga=GA1.1.1; PHPSESSID=abc  ",
+        "Referer: https://manage.example.com/manage_customer/khlist",
+        "",
+        #"sec-ch-ua: "Chromium";v="158", "Not.A/Brand";v="24""#,
+        "sec-ch-ua-mobile: ?0",
+        "X-Requested-With: XMLHttpRequest", "",
+    ])
+
+    let p1 = DevToolboxCore.parseHeaders(chrome)
+    expect(p1?.count == 8 && p1?.first?.name == "accept" && p1?.first?.value == "*/*", "格式 1：名值分行识别", "\(p1?.count ?? -1) 条")
+    expect(p1?.contains { $0.name == "content-length" } == true, "解析层保留 content-length（过滤只发生在输出）")
+    expect(p1?[4].value == "https://manage.example.com/manage_customer/khlist", "格式 1：值里的 https:// 冒号不误判")
+    let p2 = DevToolboxCore.parseHeaders(raw)
+    expect(p2?.count == 8 && p2?[3].name == "Cookie" && p2?[3].value == "_ga=GA1.1.1; PHPSESSID=abc", "格式 2：Name: value 识别 + 空行/空白忽略", "\(p2?.count ?? -1) 条")
+    expect(p2?[4].value == "https://manage.example.com/manage_customer/khlist", "格式 2：只按第一个冒号切")
+
+    expect(DevToolboxCore.headersToJSON(chrome) == lines([
+        "{",
+        #"    "accept": "*/*","#,
+        #"    "cookie": "_ga=GA1.1.1; PHPSESSID=abc","#,
+        #"    "referer": "https://manage.example.com/manage_customer/khlist","#,
+        #"    "sec-ch-ua": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\"","#,
+        #"    "sec-ch-ua-mobile": "?0","#,
+        #"    "x-requested-with": "XMLHttpRequest""#,
+        "}",
+    ]), "JSON 对象：保持顺序、引号转义、/ 不转义")
+    let array = DevToolboxCore.headersToLines(raw)
+    expect(array == lines([
+        "[",
+        #"    "Accept: */*","#,
+        #"    "Cookie: _ga=GA1.1.1; PHPSESSID=abc","#,
+        #"    "Referer: https://manage.example.com/manage_customer/khlist","#,
+        #"    "sec-ch-ua: \"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\"","#,
+        #"    "sec-ch-ua-mobile: ?0","#,
+        #"    "X-Requested-With: XMLHttpRequest""#,
+        "]",
+    ]), "字符串数组：每项 Name: value")
+    for (label, text) in [("JSON 对象", DevToolboxCore.headersToJSON(raw)), ("字符串数组", array)] {
+        let lower = (text ?? "").lowercased()
+        expect(!lower.contains("content-length") && !lower.contains("connection"), "\(label)：默认剔除 content-length / connection")
+    }
+    // 两种输出都必须是合法 JSON
+    for (label, text) in [("JSON 对象", DevToolboxCore.headersToJSON(raw)), ("字符串数组", array)] {
+        let ok = text.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } != nil
+        expect(ok, "\(label) 输出是合法 JSON")
+    }
+
+    // 边界
+    let dup = DevToolboxCore.headersToJSON(lines(["Cookie: a=1", "Accept: x", "cookie: b=2", "accept: y"]))
+    expect(dup == lines(["{", #"    "Cookie": "a=1; b=2","#, #"    "Accept": "x, y""#, "}"]), "同名头合并：Cookie 用 ; 其它用 ,")
+    expect(DevToolboxCore.headersToLines(lines(["Cookie: a=1", "cookie: b=2"]))?.components(separatedBy: "ookie: ").count == 3,
+           "字符串数组不合并同名头")
+    expect(DevToolboxCore.parseHeaders(lines(["GET /api/list HTTP/1.1", "Host: a.com"]))?.map(\.name) == ["Host"], "跳过请求行")
+    expect(DevToolboxCore.parseHeaders(lines([":authority", "a.com", ":method", "GET"]))?.first?.name == ":authority", "格式 1：HTTP/2 伪头可识别")
+    expect(DevToolboxCore.parseHeaders(":authority: a.com")?.first?.value == "a.com", "格式 2：HTTP/2 伪头")
+    expect(DevToolboxCore.parseHeaders(lines(["accept", "*/*", "x-empty"]))?.last?.value == "", "格式 1：奇数行末项给空值")
+    expect(DevToolboxCore.headersToJSON("这不是 header\n随便一段话") == nil, "非 header 文本返回 nil")
+    expect(DevToolboxCore.headersToJSON("  \n ") == nil, "空白输入返回 nil")
+    expect(DevToolboxCore.parseHeaders("已解码：\nmessage ClientVariations {\n}") == nil, "只有注释段返回 nil")
+
+    // 真实样本：Google 搜索请求（HTTP/2 伪头 + 尾部「已解码：」注释段），cookie 截短
+    let google = lines([
+        ":authority", "www.google.com",
+        ":method", "GET",
+        ":path", "/search?q=dada&rlz=1C5CHFA_en__1188US1190&ie=UTF-8",
+        ":scheme", "https",
+        "accept", "text/html,application/xhtml+xml,*/*;q=0.8",
+        "accept-encoding", "gzip, deflate, br, zstd, dcb, dcz",
+        "available-dictionary", ":QtfTXTeiiz0P238uTzt1+S2qbctMaXngZjJFO295AlE=:",
+        "sec-ch-ua", #""Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158""#,
+        "sec-ch-ua-model", #""""#,
+        "upgrade-insecure-requests", "1",
+        "x-browser-copyright", "Copyright 2026 Google LLC. All Rights Reserved.",
+        "已解码：",
+        "message ClientVariations {",
+        "  // 活跃的client experiment variation IDs",
+        "  repeated int32 variation_id = [3313321, 3330196, 3362822, 101006825];",
+        "  repeated int32 trigger_variation_id = [101006181, 101006685, 101006736, 101007172];",
+        "}",
+    ])
+    let g = DevToolboxCore.parseHeaders(google)
+    expect(g?.count == 11, "尾部「已解码：」注释段被忽略，头部照常解析", "\(g?.count ?? -1) 条")
+    expect(g?.contains { $0.name == ":authority" } == true, "解析层仍保留伪头（过滤只发生在输出）")
+    expect(g?.last?.name == "x-browser-copyright", "最后一条是注释段之前的头")
+    expect(g?.contains { $0.name == "message ClientVariations {" } == false, "注释段内容不进结果")
+    let gJSON = DevToolboxCore.headersToJSON(google)
+    expect(gJSON?.contains("\"已解码\"") == false && gJSON?.contains("ClientVariations") == false, "JSON 输出不含注释段")
+    expect([":authority" : "", ":method" : "", ":path" : "", ":scheme" : ""].allSatisfy { gJSON?.contains("\"\($0.key)\"") == false },
+           "JSON 输出不含 :authority/:method/:path/:scheme 伪头")
+    expect(gJSON?.components(separatedBy: "\n").count == 9, "JSON 输出 7 条真头（首尾两行是大括号）", "\(gJSON?.components(separatedBy: "\n").count ?? -1) 行")
+    expect(gJSON.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } != nil, "带注释段的样本输出仍是合法 JSON")
+    let gArray = DevToolboxCore.headersToLines(google)
+    expect(gArray?.contains(":authority") == false && gArray?.contains("www.google.com") == false, "字符串数组：伪头同样不输出")
+    expect(gArray?.contains("\"accept: text/html") == true, "字符串数组：首条是真头 accept", gArray?.components(separatedBy: "\n")[1] ?? "")
+
+    // 尾部粘连的说明文字（没有「：」标记）就地收尾，不整份丢掉
+    expect(DevToolboxCore.parseHeaders(lines(["accept", "*/*", "some trailing noise"]))?.count == 1, "粘连说明文字：已识别的头保留")
+
+    // 导航 + 面板：选中后渲染出两个输出模式
+    expect(DevTool.defaultOrder.firstIndex(of: .header) == 2, "默认排在 JSON 转 PHP 后面")
+    let settings = ToolSettings(tool: "devToolbox-header-probe", schema: 1)
+    settings.removeAll()
+    let state = DevToolboxPanelState()
+    state.selected = .header
+    let hosting = host(DevToolboxPanelView(tool: DevToolbox(settings: settings), state: state), width: 720, height: 480)
+    if let rep = render(hosting) {
+        let text = ocr(rep, "Header 格式化").joined(separator: "|").replacingOccurrences(of: " ", with: "")
+        expect(text.contains("Header格式化"), "导航出现 Header 格式化")
+        expect(text.contains("JSON对象") && text.contains("字符串数组"), "两种输出切换可见")
+        expect(text.contains("请求头"), "输入占位文案可见")
+    } else {
+        expect(false, "Header 面板渲染失败")
+    }
+    settings.removeAll()
+}
+
 MainActor.assumeIsolated {
     runProbe()
     runPasswordProbe()
     runJSONPHPProbe()
+    runHeaderProbe()
     runNotepadProbe()
     exit(failures == 0 ? 0 : 1)
 }

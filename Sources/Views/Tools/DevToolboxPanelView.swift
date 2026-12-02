@@ -79,6 +79,13 @@ struct DevToolboxPanelView: View {
             ).toolPane(.jsonPHP, selected: state.selected)
 
             LiveConverter(
+                title: "Header 格式化",
+                directions: [("JSON 对象", DevToolboxCore.headersToJSON), ("字符串数组", DevToolboxCore.headersToLines)],
+                placeholder: "粘贴 F12 复制的请求头…",
+                emptyHint: "自动识别两种复制格式：名、值分行（Chrome 直接复制）或 Name: value 每行一条。\n\nJSON 对象：保持原顺序，同名头合并。\n字符串数组：每项 \"Name: value\"，可直接用作 PHP CURLOPT_HTTPHEADER。\n\ncontent-length、connection 默认不输出（前者按实际请求体重算，后者是逐跳头）；:authority、:method、:path、:scheme 这类伪头也不输出。\n\nChrome 追加的「已解码：」等注释段会被忽略。"
+            ).toolPane(.header, selected: state.selected)
+
+            LiveConverter(
                 title: "Base64",
                 directions: [("编码", { $0.isEmpty ? nil : DevToolboxCore.base64Encode($0) }),
                              ("解码", DevToolboxCore.base64Decode)],

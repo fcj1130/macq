@@ -432,3 +432,9 @@
 "已处理" = "Done";
 "处理完了" = "Mark as done";
 "还有 %d 条到点提醒" = "%d more reminders are due";
+/* Header 格式化 */
+"Header 格式化" = "Header Formatter";
+"JSON 对象" = "JSON Object";
+"字符串数组" = "String Array";
+"粘贴 F12 复制的请求头…" = "Paste headers copied from DevTools…";
+"自动识别两种复制格式：名、值分行（Chrome 直接复制）或 Name: value 每行一条。\n\nJSON 对象：保持原顺序，同名头合并。\n字符串数组：每项 \"Name: value\"，可直接用作 PHP CURLOPT_HTTPHEADER。\n\ncontent-length、connection 默认不输出（前者按实际请求体重算，后者是逐跳头）；:authority、:method、:path、:scheme 这类伪头也不输出。\n\nChrome 追加的「已解码：」等注释段会被忽略。" = "Both copy formats are detected: name and value on separate lines (Chrome) or one Name: value per line.\n\nJSON Object: keeps the original order, merges duplicate headers.\nString Array: one \"Name: value\" per item, ready for PHP CURLOPT_HTTPHEADER.\n\ncontent-length and connection are omitted by default (the first is recomputed from the actual body, the second is hop-by-hop); pseudo-headers such as :authority, :method, :path and :scheme are dropped too.\n\nTrailing notes such as Chrome's \"Decoded:\" block are ignored.";
