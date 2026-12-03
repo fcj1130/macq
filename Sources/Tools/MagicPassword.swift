@@ -81,6 +81,13 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     private(set) var pendingTarget: AutoTypeTarget?
     private(set) var pendingCandidates: [PasswordEntry] = []
 
+    /// 老版本存下来的默认序列（无延迟、无清空）：启动时升级成新默认。
+    /// 只认这两个已知的旧默认值，用户自己改过的不动。
+    private static let legacySequences: Set<String> = [
+        "{USERNAME}{TAB}{PASSWORD}{ENTER}",
+        "{CLEAR}{USERNAME}{TAB}{PASSWORD}{ENTER}",
+    ]
+
     init(store: PasswordStore? = nil) {
         let store = store ?? PasswordStore()
         self.store = store
@@ -93,6 +100,11 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
         autoLockMinutes = settings.int("autoLockMinutes", 5)
         biometricEnabled = settings.bool("biometric", true)
         self.settings = settings
+
+        if Self.legacySequences.contains(defaultSequence) {
+            defaultSequence = AutoTypeSequence.standard
+            settings.set(defaultSequence, "defaultSequence")
+        }
 
         hotKey.onFire = { [weak self] in self?.fire() }
         doubleTap.onFire = { [weak self] in self?.fire() }

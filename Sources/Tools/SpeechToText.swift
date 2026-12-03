@@ -248,8 +248,10 @@ final class SpeechToText: ToggleableTool {
         recorder.prerollSeconds = preroll ? 0.45 : 0
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
-            if preroll && !recorder.prepare() {
-                log.info("麦克风预热未启动（设备不可用）")
+            // 引擎按需启动（常驻会一直占用麦克风，菜单栏会亮指示图标）。
+            // 这里只确认权限与设备可用性。
+            if !recorder.prepare() {
+                log.info("麦克风不可用")
             }
         case .notDetermined:
             // 第一次开启工具时直接弹系统授权框
@@ -311,13 +313,15 @@ final class SpeechToText: ToggleableTool {
             hud.show(.failed("还没有下载可用的模型"), autoHideAfter: 2.5)
             return
         }
+        // 先出胶囊再启引擎：创建 AVAudioEngine（含重采样器、装 tap）要几十到几百毫秒，
+        // 先给视觉反馈，按下就有反应（Talvio 的 overlay 也是先行显示）。
+        phase = .listening
+        hud.show(.listening)
         guard recorder.start() else {
             phase = .failed("麦克风启动失败")
             hud.show(.failed("麦克风启动失败"), autoHideAfter: 2.5)
             return
         }
-        phase = .listening
-        hud.show(.listening)
         startStreaming()
     }
 
@@ -377,12 +381,13 @@ final class SpeechToText: ToggleableTool {
         frameFeed = nil
         recorder.onFrame = nil
         let pcm = recorder.stop()
+        // 音频已经拿到手，识别不需要麦克风了。但不立刻销毁引擎：
+        // 连续按热键会反复创建 AVAudioEngine，20 秒无操作才释放。
+        // （20 秒后麦克风的系统指示图标会自动消失）
+        defer { recorder.scheduleShutdown() }
+
         // 少于 0.1 秒当误触。必须用实时帧数：pcm 里还含 450ms 预热，
         // 拿 pcm.count 判的话「一按就松」永远算够长，会把环境音送去识别。
-        // 音频已经拿到手，识别不需要麦克风了：立刻释放，
-        // 否则引擎空转会让系统在菜单栏常亮麦克风指示图标。
-        defer { recorder.shutdown() }
-
         guard recorder.liveSampleCount > 1_600 else {
             phase = .idle
             hud.show(.failed("太短了，再说一次"), autoHideAfter: 1.6)
@@ -421,7 +426,9 @@ final class SpeechToText: ToggleableTool {
             return
         }
         SpeechTextInjector.insert(text, autoEnter: autoEnter)
-        hud.show(.done, autoHideAfter: 1.0)
+        // 成功提示短促收尾（Talvio 是 280ms）：字已经进输入框了，
+        // 停留太久反而挡视线，也让人以为还没结束。
+        hud.show(.done, autoHideAfter: 0.32)
     }
 
     private func transcribe(_ pcm: [Float]) async {

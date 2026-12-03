@@ -180,17 +180,18 @@ enum AutoTypeEvent: Equatable {
 
 /// 序列解析与执行。
 ///
-/// 默认序列 {USERNAME}{TAB}{PASSWORD}{ENTER}，与 KeePass 的默认一致。
+/// 默认序列带前置清空和几个小延迟：先等焦点稳定、清掉输入框里的旧内容，
+/// 再逐段输入。直接连打字符在网页表单里常丢第一个字符或触发自动补全。
 /// 占位符：{USERNAME} {PASSWORD} {TITLE} {URL} {NOTES} {TAGS} {GROUP}
 /// 按键：{TAB} {ENTER} {SPACE} {BACKSPACE} {ESC} {CLEAR} {DELAY 200}
 /// 其它内容按原样输入（字面的花括号用 {{ }} 转义）。
 enum AutoTypeSequence {
-    static let standard = "{USERNAME}{TAB}{PASSWORD}{ENTER}"
+    static let standard = "{DELAY 100}{CLEAR}{USERNAME}{DELAY 100}{TAB}{DELAY 100}{PASSWORD}{ENTER}"
 
     /// 设置页里的可复制示例
     static let presets: [(name: String, sequence: String)] = [
         ("浏览器登录（默认）", standard),
-        ("先清空再输入", "{CLEAR}{USERNAME}{TAB}{PASSWORD}{ENTER}"),
+        ("不带延迟", "{USERNAME}{TAB}{PASSWORD}{ENTER}"),
         ("只要密码", "{PASSWORD}"),
         ("账号密码分两行", "{USERNAME}{ENTER}{PASSWORD}{ENTER}"),
     ]

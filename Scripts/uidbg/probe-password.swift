@@ -36,11 +36,22 @@ func runProbe() {
     entry.notes = "备注内容"
 
     let standard = AutoTypeSequence.events(AutoTypeSequence.standard, entry: entry, groupName: "开发")
-    expect(standard.count == 4, "默认序列解析成 4 段", "\(standard.count)")
-    expect(standard.first == .text("joe@work"), "首位是用户名")
-    expect(standard[1] == .key(48), "第二段是 TAB（键码 48）", "\(standard[1])")
-    expect(standard[2] == .text("S3cret!"), "第三段是密码")
+    let standardShape = standard.map { event -> String in
+        switch event {
+        case .text(let text): return "text(\(text))"
+        case .key(let code): return "key(\(code))"
+        case .clearField: return "clear"
+        case .delay(let ms): return "delay(\(ms))"
+        }
+    }
+    expect(standard.count == 8, "默认序列解析成 8 段", "\(standard.count)：\(standardShape)")
+    expect(standard[0] == .delay(100), "首位是 100ms 延迟，等焦点稳定")
+    expect(standard[1] == .clearField, "先清空目标输入框")
+    expect(standard[2] == .text("joe@work"), "第三段是用户名")
+    expect(standard[4] == .key(48), "TAB 键码 48", "\(standard[4])")
+    expect(standard[6] == .text("S3cret!"), "第六段是密码")
     expect(standard.last == .key(36), "末位是 ENTER（键码 36）", "\(standard.last.map { "\($0)" } ?? "nil")")
+    expect(standard.filter { if case .delay = $0 { return true } else { return false } }.count == 3, "三处 100ms 延迟")
 
     let rich = AutoTypeSequence.events("账号：{USERNAME}|{PASSWORD}\n{TITLE}{CLEAR}{DELAY 120}", entry: entry, groupName: "开发")
     let richText = rich.compactMap { event -> String? in

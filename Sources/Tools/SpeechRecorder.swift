@@ -44,8 +44,8 @@ final class SpeechRecorder: @unchecked Sendable {
     /// 预热保留的时长（秒）
     var prerollSeconds: Double = 0.45
 
-    /// 回调必须在锁里读写：音频线程每 20ms 读一次，主线程松手时会把它置 nil。
-    /// 裸读一个可回收的闭包属性 = ARC 计数竞争 = 堆被写坏（实测松开 fn 就崩）。
+    /// 回调在锁内读写：音频线程每 20ms 读一次，主线程松手时会把它置 nil。
+    /// 裸读可回收的闭包属性会让引用计数与对象释放产生竞争。
     private var levelSink: (@Sendable (Float) -> Void)?
     private var frameSink: (@Sendable ([Float]) -> Void)?
 
@@ -60,7 +60,12 @@ final class SpeechRecorder: @unchecked Sendable {
         get { lock.lock(); defer { lock.unlock() }; return frameSink }
         set { lock.lock(); frameSink = newValue; lock.unlock() }
     }
-    private var lastLevelTime: TimeInterval = 0
+    /// 最近一次音量（音频线程写，主线程读）
+    private var latestLevel: Float = 0
+    /// 音量上报定时器（主线程，20Hz）
+    private var levelTimer: Timer?
+    /// 延迟释放引擎的任务
+    private var shutdownWork: DispatchWorkItem?
 
     private let log = Logger(subsystem: "com.mymy.macq", category: "SpeechRecorder")
 
@@ -87,8 +92,24 @@ final class SpeechRecorder: @unchecked Sendable {
         return liveSamples
     }
 
+    /// 延迟释放引擎：松手后不立刻销毁，避免连续按热键时反复创建 AVAudioEngine。
+    /// 反复创建/销毁 CoreAudio 引擎会抖动 IOProc 与线程，实测连续三次就可能出问题。
+    func scheduleShutdown(after delay: TimeInterval = 20) {
+        shutdownWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.shutdown() }
+        shutdownWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// 取消待执行的释放（又要开始录音了）
+    func cancelScheduledShutdown() {
+        shutdownWork?.cancel()
+        shutdownWork = nil
+    }
+
     /// 停止预热（关闭工具时调用，释放麦克风）
     func shutdown() {
+        cancelScheduledShutdown()
         stopEngine()
         state = .stopped
     }
@@ -96,6 +117,7 @@ final class SpeechRecorder: @unchecked Sendable {
     /// 按下热键：开始收集，并把预热缓冲接到最前面
     @discardableResult
     func start() -> Bool {
+        cancelScheduledShutdown()
         if engine == nil {
             guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
                 state = .failed("没有麦克风权限")
@@ -115,12 +137,14 @@ final class SpeechRecorder: @unchecked Sendable {
         liveSamples = 0
         recording = true
         lock.unlock()
+        startLevelTicker()
         state = .recording
         return true
     }
 
     /// 松开热键：返回这段 16kHz PCM
     func stop() -> [Float] {
+        stopLevelTicker()
         lock.lock()
         recording = false
         let samples = captured
@@ -153,7 +177,27 @@ final class SpeechRecorder: @unchecked Sendable {
         log.info("录音引擎已启动，输入 \(format.sampleRate, privacy: .public)Hz")
     }
 
+    /// 主线程 20Hz 把最新音量推给 onLevel。音频线程只写 latestLevel。
+    private func startLevelTicker() {
+        stopLevelTicker()
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            let value = self.latestLevel
+            self.lock.unlock()
+            self.levelSink?(value)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        levelTimer = timer
+    }
+
+    private func stopLevelTicker() {
+        levelTimer?.invalidate()
+        levelTimer = nil
+    }
+
     private func stopEngine() {
+        stopLevelTicker()
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -180,7 +224,6 @@ final class SpeechRecorder: @unchecked Sendable {
         let isRecording = recording
         // 在锁里取引用：值语义上等价于 retain 一次，主线程随后置 nil 也不会把它释放掉
         let frameSink = self.frameSink
-        let levelSink = self.levelSink
         if recording {
             captured.append(contentsOf: samples)
             liveSamples += samples.count
@@ -194,19 +237,16 @@ final class SpeechRecorder: @unchecked Sendable {
         lock.unlock()
 
         guard isRecording else { return }
-        frameSink?(samples)
-
-        // 音量上报限到约 20Hz
-        guard let levelSink else { return }
-        let now = Date().timeIntervalSince1970
-        guard now - lastLevelTime >= 0.05 else { return }
-        lastLevelTime = now
-
+        // 实时线程只做数值计算，结果存进受锁保护的 latestLevel，
+        // 由主线程的 20Hz 定时器推给界面。实时回调里不做分配、不建 Task、不跨 actor。
         var sum: Float = 0
         for sample in samples { sum += sample * sample }
         let rms = (sum / Float(max(samples.count, 1))).squareRoot()
-        // RMS 通常很小，放大到 0...1 的可视区间
-        levelSink(min(1, rms * 12))
+        lock.lock()
+        latestLevel = min(1, rms * 12)
+        lock.unlock()
+
+        frameSink?(samples)
     }
 
     private func convert(_ buffer: AVAudioPCMBuffer) -> [Float] {

@@ -46,11 +46,8 @@ final class ClipboardMonitor {
         guard timer == nil else { return }
         lastChangeCount = 0   // 开启时把当前剪贴板里的内容也收进来
         poll()
-        timer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
-            // 不用 MainActor.assumeIsolated：它要走并发运行时的「当前执行器」检查，
-            // 该元数据一旦被写坏就直接跳野地址（在本机崩过两次，栈都停在这一行）。
-            // 用 Task 显式跳回主 actor，路径更短。
-            Task { @MainActor in self?.poll() }
+        timer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [self] _ in
+            MainActor.assumeIsolated { self.poll() }
         }
     }
 

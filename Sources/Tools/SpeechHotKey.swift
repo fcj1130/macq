@@ -73,6 +73,8 @@ final class SpeechHoldKeyMonitor {
             callback: { _, type, event, refcon in
                 guard let refcon else { return Unmanaged.passUnretained(event) }
                 let monitor = Unmanaged<SpeechHoldKeyMonitor>.fromOpaque(refcon).takeUnretainedValue()
+                // 忽略我们自己注入的事件（模拟 ⌘V / 回车），否则会自激
+                if SynthesizedInput.isActive { return Unmanaged.passUnretained(event) }
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     MainActor.assumeIsolated { monitor.reenable() }
                     return Unmanaged.passUnretained(event)
