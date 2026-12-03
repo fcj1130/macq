@@ -1,0 +1,756 @@
+import AppKit
+import SwiftUI
+
+/// 魔法密码主界面：库浏览（分组 / 记录 / 详情）+ 设置。
+struct MagicPasswordView: View {
+    let tool: MagicPassword
+    @AppStorage(AppLanguage.storageKey) private var languageRaw = AppLanguage.systemLanguage.rawValue
+
+    private enum Page: String, CaseIterable, Identifiable {
+        case vault, settings
+        var id: String { rawValue }
+    }
+
+    private enum SheetKind: String, Identifiable {
+        case create, change
+        var id: String { rawValue }
+    }
+
+    @State private var page: Page = .vault
+    @State private var selectedGroup: UUID?
+    @State private var selection: UUID?
+    @State private var draft: PasswordEntry?
+    @State private var tagsText = ""
+    @State private var search = ""
+    @State private var reveal = false
+    @State private var sheet: SheetKind?
+    @State private var sheetError: String?
+    @State private var masterA = ""
+    @State private var masterB = ""
+    @State private var masterOld = ""
+    @State private var newGroupName = ""
+    @State private var showNewGroup = false
+    @State private var renameTarget: UUID?
+    @State private var renameText = ""
+    @State private var confirmDeleteEntry = false
+    @State private var confirmDeleteGroup = false
+
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
+
+    var body: some View {
+        @Bindable var tool = tool
+        VStack(spacing: 0) {
+            header
+            Divider()
+            switch page {
+            case .vault: vaultPage
+            case .settings: settingsPage
+            }
+        }
+        .sheet(item: $sheet) { kind in masterSheet(kind) }
+        .alert(tr("新建分组"), isPresented: $showNewGroup) {
+            TextField(tr("分组名称"), text: $newGroupName)
+            Button(tr("取消"), role: .cancel) { newGroupName = "" }
+            Button(tr("创建")) {
+                let parent = selectedGroup
+                let id = tool.store.addGroup(name: newGroupName, parent: parent)
+                newGroupName = ""
+                selectedGroup = id
+            }
+        }
+        .alert(tr("重命名分组"), isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        )) {
+            TextField(tr("分组名称"), text: $renameText)
+            Button(tr("取消"), role: .cancel) { renameTarget = nil }
+            Button(tr("保存")) {
+                if let target = renameTarget { tool.store.renameGroup(target, to: renameText) }
+                renameTarget = nil
+            }
+        }
+        .alert(tr("删除分组"), isPresented: $confirmDeleteGroup) {
+            Button(tr("取消"), role: .cancel) {}
+            Button(tr("删除"), role: .destructive) {
+                if let selectedGroup, selectedGroup != tool.store.defaultGroupID {
+                    tool.store.deleteGroup(selectedGroup)
+                    self.selectedGroup = nil
+                }
+            }
+        } message: {
+            Text(tr("分组下的记录不会删除，会并到上一级分组。"))
+        }
+        .alert(tr("删除这条记录"), isPresented: $confirmDeleteEntry) {
+            Button(tr("取消"), role: .cancel) {}
+            Button(tr("删除"), role: .destructive) {
+                if let selection {
+                    tool.store.delete([selection])
+                    self.selection = nil
+                }
+            }
+        } message: {
+            Text(tr("删除后无法恢复。"))
+        }
+        .onChange(of: selection) { _, _ in loadDraft() }
+        .onChange(of: draft) { _, new in
+            guard let new, let stored = tool.store.entry(new.id), stored != new else { return }
+            tool.store.update(new)
+        }
+        .onChange(of: tagsText) { _, new in
+            guard draft != nil else { return }
+            draft?.tags = new.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+        .onChange(of: tool.store.isUnlocked) { _, unlocked in
+            if unlocked, selection == nil { selectFirstEntry() }
+        }
+    }
+
+    private func selectFirstEntry() {
+        let first = tool.store.query(search, groupID: selectedGroup).first
+        selection = first?.id
+        loadDraft()
+    }
+
+    private func loadDraft() {
+        guard let id = selection, let entry = tool.store.entry(id) else {
+            draft = nil
+            tagsText = ""
+            return
+        }
+        draft = entry
+        tagsText = entry.tags.joined(separator: ", ")
+        reveal = false
+    }
+
+    // MARK: - 顶栏
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Picker("", selection: $page) {
+                Text(tr("密码库")).tag(Page.vault)
+                Text(tr("设置")).tag(Page.settings)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 180)
+
+            Spacer()
+
+            if tool.store.isUnlocked {
+                Label(tr("已解锁"), systemImage: "lock.open")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                Button(tr("立即锁定")) { tool.store.lock() }
+            } else if tool.store.hasVault {
+                Label(tr("已锁定"), systemImage: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if !tool.trusted {
+                Label(tr("缺辅助功能权限"), systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - 库页面
+
+    @ViewBuilder
+    private var vaultPage: some View {
+        if !tool.store.hasVault {
+            createPanel
+        } else if !tool.store.isUnlocked {
+            unlockPanel
+        } else {
+            browser
+        }
+    }
+
+    private var createPanel: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "key.horizontal.fill")
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(.secondary)
+            Text(tr("设置一个主密码"))
+                .font(.system(size: 15, weight: .semibold))
+            Text(tr("密码库用这个主密码派生的密钥加密保存在本机。主密码不落盘，忘了只能重建库。"))
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
+            SecureField(tr("主密码"), text: $masterA)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 260)
+            SecureField(tr("再次输入"), text: $masterB)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 260)
+            strengthBar(masterA)
+            Button(tr("创建密码库")) { createVault() }
+                .keyboardShortcut(.defaultAction)
+                .disabled(masterA.isEmpty || masterA != masterB)
+            if let sheetError {
+                Text(sheetError).font(.caption).foregroundStyle(.red)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    private var unlockPanel: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(.secondary)
+            Text(tr("输入主密码解锁"))
+                .font(.system(size: 15, weight: .semibold))
+            SecureField(tr("主密码"), text: $masterA)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 260)
+                .onSubmit { unlock() }
+            HStack(spacing: 10) {
+                Button(tr("解锁")) { unlock() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(masterA.isEmpty)
+                if tool.biometricAvailable && VaultKeychain.hasKey {
+                    Button {
+                        Task {
+                            if !(await tool.unlockWithBiometrics()) {
+                                sheetError = tr("Touch ID 没通过，用主密码解锁")
+                            }
+                        }
+                    } label: {
+                        Label(tr("Touch ID"), systemImage: "touchid")
+                    }
+                }
+            }
+            if let sheetError {
+                Text(sheetError).font(.caption).foregroundStyle(.red)
+            }
+            Text(String(format: tr("闲置 %@ 分钟后自动锁定"), tool.autoLockMinutes > 0 ? "\(tool.autoLockMinutes)" : tr("不")))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    /// 三列网格。最小宽度合计要留在详情区可用宽度之内（主窗口 880 − 侧栏 ≈ 650），
+    /// 否则 HSplitView 会反过来要求更宽，把左侧导航挤出窗口。
+    private var browser: some View {
+        HSplitView {
+            groupsColumn
+                .frame(minWidth: 120, idealWidth: 160, maxWidth: 240)
+            entriesColumn
+                .frame(minWidth: 170, idealWidth: 250, maxWidth: 360)
+            detailColumn
+                .frame(minWidth: 200, maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - 分组列
+
+    private var groupsColumn: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    groupRow(id: nil, name: tr("全部记录"), icon: "tray.full", depth: 0)
+                    groupRows(parent: nil, depth: 0)
+                }
+                .padding(6)
+            }
+            Divider()
+            HStack(spacing: 6) {
+                Button {
+                    newGroupName = ""
+                    showNewGroup = true
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                }
+                .buttonStyle(.borderless)
+                .help(tr("新建分组"))
+                if let selectedGroup, selectedGroup != tool.store.defaultGroupID {
+                    Button {
+                        renameText = tool.store.groups.first { $0.id == selectedGroup }?.name ?? ""
+                        renameTarget = selectedGroup
+                    } label: {
+                        Image(systemName: "pencil")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(tr("重命名分组"))
+                    Button {
+                        confirmDeleteGroup = true
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(tr("删除分组"))
+                }
+                Spacer()
+            }
+            .padding(6)
+        }
+    }
+
+    /// 递归渲染分组树。返回 AnyView 是必须的：`some View` 会形成自引用的不透明类型，编译不过。
+    private func groupRows(parent: UUID?, depth: Int) -> AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(tool.store.children(of: parent)) { group in
+                    groupRow(id: group.id, name: group.name, icon: group.icon, depth: depth)
+                    groupRows(parent: group.id, depth: depth + 1)
+                }
+            }
+        )
+    }
+
+    private func groupRow(id: UUID?, name: String, icon: String, depth: Int) -> some View {
+        let selected = selectedGroup == id
+        let count = tool.store.entries(in: id).count
+        return HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 11))
+                .foregroundStyle(selected ? .white : .secondary)
+            Text(name)
+                .font(.system(size: 12))
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            Text("\(count)")
+                .font(.system(size: 10))
+                .foregroundStyle(selected ? Color.white.opacity(0.8) : Color.secondary.opacity(0.55))
+        }
+        .padding(.leading, CGFloat(depth) * 12 + 6)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Color.accentColor : Color.clear))
+        .foregroundStyle(selected ? Color.white : Color.primary)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            selectedGroup = id
+            selectFirstEntry()
+        }
+    }
+
+    // MARK: - 记录列
+
+    private var entriesColumn: some View {
+        let list = tool.store.query(search, groupID: selectedGroup)
+        return VStack(spacing: 0) {
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.system(size: 11))
+                TextField(tr("搜索"), text: $search)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            Divider()
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    if list.isEmpty {
+                        Text(tr("还没有记录"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 24)
+                    }
+                    ForEach(list) { entry in
+                        entryRow(entry, selected: entry.id == selection)
+                    }
+                }
+                .padding(6)
+            }
+            Divider()
+            HStack(spacing: 6) {
+                Button {
+                    let group = selectedGroup ?? tool.store.defaultGroupID
+                    let entry = tool.store.addEntry(in: group)
+                    page = .vault
+                    search = ""
+                    selection = entry.id
+                    loadDraft()
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.borderless)
+                .help(tr("新建记录"))
+                if selection != nil {
+                    Button { confirmDeleteEntry = true } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(tr("删除记录"))
+                }
+                Spacer()
+                Text("\(list.count)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(6)
+        }
+    }
+
+    private func entryRow(_ entry: PasswordEntry, selected: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(entry.title)
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(1)
+            Text(entry.username.isEmpty ? tr("（无用户名）") : entry.username)
+                .font(.system(size: 10))
+                .foregroundStyle(selected ? .white.opacity(0.85) : .secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Color.accentColor : Color.clear))
+        .foregroundStyle(selected ? Color.white : Color.primary)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            selection = entry.id
+            loadDraft()
+        }
+        .contextMenu {
+            Button(tr("输入到前台 app")) { tool.choose(entry) }
+            Button(tr("复制密码")) { copy(entry.secret) }
+            Button(tr("复制用户名")) { copy(entry.username) }
+        }
+    }
+
+    private func copy(_ text: String) {
+        guard !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        tool.noteActivity()
+    }
+
+    // MARK: - 详情列
+
+    @ViewBuilder
+    private var detailColumn: some View {
+        if let entry = draft {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(entry.title.isEmpty ? tr("未命名") : entry.title)
+                            .font(.system(size: 14, weight: .semibold))
+                        Spacer()
+                        Button {
+                            tool.choose(entry)
+                        } label: {
+                            Label(tr("输入"), systemImage: "keyboard")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
+                    field(tr("标题")) {
+                        TextField(tr("标题"), text: binding(\.title))
+                    }
+                    field(tr("用户名")) {
+                        HStack(spacing: 6) {
+                            TextField(tr("用户名"), text: binding(\.username))
+                            Button { copy(entry.username) } label: { Image(systemName: "doc.on.doc") }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                    field(tr("密码")) {
+                        HStack(spacing: 6) {
+                            Group {
+                                if reveal {
+                                    TextField(tr("密码"), text: binding(\.secret))
+                                } else {
+                                    SecureField(tr("密码"), text: binding(\.secret))
+                                }
+                            }
+                            .font(.system(size: 12, design: .monospaced))
+                            Button { reveal.toggle() } label: {
+                                Image(systemName: reveal ? "eye.slash" : "eye")
+                            }
+                            .buttonStyle(.borderless)
+                            Button {
+                                draft?.secret = PasswordGenerator.make()
+                            } label: {
+                                Image(systemName: "dice")
+                            }
+                            .buttonStyle(.borderless)
+                            .help(tr("生成随机密码"))
+                            Button { copy(entry.secret) } label: { Image(systemName: "doc.on.doc") }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                    strengthBar(entry.secret)
+                    field(tr("网址")) {
+                        TextField("https://", text: binding(\.url))
+                    }
+                    field(tr("标签")) {
+                        TextField(tr("用逗号分隔"), text: $tagsText)
+                    }
+                    field(tr("分组")) {
+                        Picker("", selection: binding(\.groupID)) {
+                            ForEach(flatGroups, id: \.id) { group in
+                                Text(tool.store.path(of: group.id)).tag(group.id)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    field(tr("备注")) {
+                        TextEditor(text: binding(\.notes))
+                            .font(.system(size: 12))
+                            .frame(minHeight: 64)
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.secondary.opacity(0.25)))
+                    }
+
+                    DisclosureGroup(tr("这条记录的自定义输入序列")) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField(AutoTypeSequence.standard, text: binding(\.autoType))
+                                .font(.system(size: 11, design: .monospaced))
+                                .textFieldStyle(.roundedBorder)
+                            Text(String(format: tr("留空表示用默认序列：%@"), tool.defaultSequence))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.system(size: 12))
+                }
+                .padding(14)
+            }
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: "sidebar.right")
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(.tertiary)
+                Text(tr("选一条记录查看详情"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var flatGroups: [PasswordGroup] {
+        tool.store.groups.sorted { tool.store.path(of: $0.id).localizedStandardCompare(tool.store.path(of: $1.id)) == .orderedAscending }
+    }
+
+    private func binding<T>(_ keyPath: WritableKeyPath<PasswordEntry, T>) -> Binding<T> {
+        Binding(
+            get: { draft?[keyPath: keyPath] ?? (draft?[keyPath: keyPath])! },
+            set: { draft?[keyPath: keyPath] = $0 }
+        )
+    }
+
+    private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+            content()
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12))
+        }
+    }
+
+    private func strengthBar(_ text: String) -> some View {
+        let (label, value, color) = strength(text)
+        return VStack(alignment: .leading, spacing: 3) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.15))
+                    Capsule().fill(color).frame(width: max(0, geo.size.width * value))
+                }
+            }
+            .frame(height: 4)
+            .frame(maxWidth: 260)
+            if !text.isEmpty {
+                Text(label).font(.caption2).foregroundStyle(color)
+            }
+        }
+    }
+
+    private func strength(_ text: String) -> (String, Double, Color) {
+        guard !text.isEmpty else { return ("", 0, .secondary) }
+        var score = 0.0
+        if text.count >= 8 { score += 0.2 }
+        if text.count >= 12 { score += 0.2 }
+        if text.count >= 18 { score += 0.15 }
+        if text.rangeOfCharacter(from: .lowercaseLetters) != nil { score += 0.1 }
+        if text.rangeOfCharacter(from: .uppercaseLetters) != nil { score += 0.1 }
+        if text.rangeOfCharacter(from: .decimalDigits) != nil { score += 0.1 }
+        if text.rangeOfCharacter(from: CharacterSet.alphanumerics.inverted) != nil { score += 0.15 }
+        let value = min(1, score)
+        let label = value < 0.4 ? tr("弱") : (value < 0.75 ? tr("中") : tr("强"))
+        let color: Color = value < 0.4 ? .red : (value < 0.75 ? .orange : .green)
+        return (label, value, color)
+    }
+
+    // MARK: - 设置页面
+
+    private var settingsPage: some View {
+        @Bindable var tool = tool
+        return Form {
+            Section {
+                Toggle(tr("启用魔法密码"), isOn: $tool.enabled)
+            } footer: {
+                Text(String(format: tr("启用后按 %@ 唤起：匹配到唯一记录就直接输入账号密码。"), tool.trigger.display))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section(tr("唤起方式")) {
+                HStack {
+                    Text(tr("快捷键"))
+                    Spacer()
+                    Text(tool.recorder.isRecording ? tr("按下组合键或双击修饰键…") : tool.trigger.display)
+                        .font(.system(.body, design: .rounded).weight(.medium))
+                        .foregroundStyle(tool.recorder.isRecording ? .secondary : .primary)
+                    Button(tool.recorder.isRecording ? tr("取消") : tr("录制")) {
+                        if tool.recorder.isRecording {
+                            tool.recorder.stop()
+                        } else {
+                            tool.recorder.start { trigger in tool.trigger = trigger }
+                        }
+                    }
+                    Button(tr("重置")) { tool.resetTrigger() }
+                }
+                if let failure = tool.triggerFailure {
+                    Text(failure).font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Section {
+                TextField("", text: $tool.defaultSequence)
+                    .font(.system(size: 12, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Menu(tr("插入示例")) {
+                        ForEach(AutoTypeSequence.presets, id: \.sequence) { preset in
+                            Button(preset.name) { tool.defaultSequence = preset.sequence }
+                        }
+                        Divider()
+                        Button(tr("恢复默认")) { tool.defaultSequence = AutoTypeSequence.standard }
+                    }
+                    .frame(width: 130)
+                    Spacer()
+                }
+            } header: {
+                Text(tr("默认输入序列"))
+            } footer: {
+                Text(tr("占位符：{USERNAME} {PASSWORD} {TITLE} {URL} {NOTES} {TAGS} {GROUP}；按键：{TAB} {ENTER} {SPACE} {BACKSPACE} {ESC} {CLEAR} {DELAY 200}。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section(tr("安全")) {
+                Picker(tr("闲置自动锁定"), selection: $tool.autoLockMinutes) {
+                    ForEach(MagicPassword.lockPresets, id: \.self) { minutes in
+                        Text(minutes == 0 ? tr("不自动锁定") : String(format: tr("%d 分钟"), "\(minutes)")).tag(minutes)
+                    }
+                }
+                Toggle(tr("允许 Touch ID 解锁"), isOn: $tool.biometricEnabled)
+                Button(tr("修改主密码")) {
+                    masterA = ""
+                    masterB = ""
+                    masterOld = ""
+                    sheetError = nil
+                    sheet = .change
+                }
+                HStack {
+                    Text(tr("密码库文件"))
+                    Spacer()
+                    Text(tool.store.vaultURL.path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button(tr("打开")) {
+                        NSWorkspace.shared.activateFileViewerSelecting([tool.store.vaultURL])
+                    }
+                    .controlSize(.small)
+                }
+                if !tool.biometricAvailable {
+                    Text(tr("这台机器没有可用的 Touch ID（外接键盘或无指纹传感器）。"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            EmptyView()
+                .permissionSection(tool)
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - 主密码弹窗
+
+    private func masterSheet(_ kind: SheetKind) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(kind == .create ? tr("设置主密码") : tr("修改主密码"))
+                .font(.system(size: 14, weight: .semibold))
+            if kind == .change {
+                SecureField(tr("当前主密码"), text: $masterOld)
+                    .textFieldStyle(.roundedBorder)
+            }
+            SecureField(tr("新主密码"), text: $masterA)
+                .textFieldStyle(.roundedBorder)
+            SecureField(tr("再次输入新主密码"), text: $masterB)
+                .textFieldStyle(.roundedBorder)
+            strengthBar(masterA)
+            if let sheetError {
+                Text(sheetError).font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button(tr("取消")) { sheet = nil }
+                Button(kind == .create ? tr("创建") : tr("保存")) { submitMaster(kind) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(masterA.isEmpty || masterA != masterB)
+            }
+        }
+        .padding(20)
+        .frame(width: 340)
+    }
+
+    private func submitMaster(_ kind: SheetKind) {
+        sheetError = nil
+        do {
+            switch kind {
+            case .create:
+                try tool.createVault(master: masterA)
+            case .change:
+                try tool.changeMaster(from: masterOld, to: masterA)
+            }
+            masterA = ""
+            masterB = ""
+            masterOld = ""
+            sheet = nil
+        } catch {
+            sheetError = error.localizedDescription
+        }
+    }
+
+    private func createVault() {
+        do {
+            try tool.createVault(master: masterA)
+            masterA = ""
+            masterB = ""
+            selectFirstEntry()
+        } catch {
+            sheetError = error.localizedDescription
+        }
+    }
+
+    private func unlock() {
+        do {
+            try tool.unlock(master: masterA)
+            masterA = ""
+            sheetError = nil
+            selectFirstEntry()
+        } catch {
+            sheetError = error.localizedDescription
+        }
+    }
+}

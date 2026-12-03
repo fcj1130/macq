@@ -379,6 +379,10 @@ final class SpeechToText: ToggleableTool {
         let pcm = recorder.stop()
         // 少于 0.1 秒当误触。必须用实时帧数：pcm 里还含 450ms 预热，
         // 拿 pcm.count 判的话「一按就松」永远算够长，会把环境音送去识别。
+        // 音频已经拿到手，识别不需要麦克风了：立刻释放，
+        // 否则引擎空转会让系统在菜单栏常亮麦克风指示图标。
+        defer { recorder.shutdown() }
+
         guard recorder.liveSampleCount > 1_600 else {
             phase = .idle
             hud.show(.failed("太短了，再说一次"), autoHideAfter: 1.6)

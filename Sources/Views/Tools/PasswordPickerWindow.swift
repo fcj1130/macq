@@ -1,0 +1,186 @@
+import AppKit
+import Carbon.HIToolbox
+import OSLog
+import SwiftUI
+
+/// 选择框状态。窗口持有它，SwiftUI 视图只做渲染与双向绑定 ——
+/// 这样「每次唤起都重置」能同步完成，不会先闪一下上次的内容。
+@MainActor
+@Observable
+final class VaultPickerState {
+    var phase: PasswordPickerWindow.Phase = .choose
+    var query = ""
+    var selected = 0
+    var master = ""
+    var error: String?
+    var busy = false
+    /// 每次唤起自增：视图据此把搜索框焦点收回来
+    var presentation = 0
+
+    func reset(phase: PasswordPickerWindow.Phase) {
+        self.phase = phase
+        query = ""
+        selected = 0
+        master = ""
+        error = nil
+        busy = false
+        presentation += 1
+    }
+
+    /// 当前可见记录：有高亮候选就只在候选里筛，没有候选就列全部（让用户自己找）
+    func visibleEntries(_ tool: MagicPassword) -> [PasswordEntry] {
+        let base = tool.pendingCandidates.isEmpty ? tool.store.entries : tool.pendingCandidates
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = keyword.isEmpty ? base : base.filter { $0.searchText.contains(keyword) }
+        if tool.pendingCandidates.isEmpty {
+            return filtered.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        }
+        return filtered
+    }
+}
+
+/// 自动输入选择框：**与主窗口互相独立的浮动面板**。
+///
+/// 用 NSPanel + .nonactivatingPanel：能拿键盘焦点但不激活 macq，
+/// 收起后焦点回到原 app，合成的按键才打得进去。
+/// 键盘处理放在本地事件监听里：↑↓ 选择、⏎ 输入、esc 收起，其它按键交给搜索框。
+@MainActor
+final class PasswordPickerWindow: NSObject, NSWindowDelegate {
+    enum Phase { case unlock, choose }
+
+    private static let log = Logger(subsystem: "com.mymy.macq", category: "password-picker")
+
+    private let window: NSPanel
+    private let tool: MagicPassword
+    let state = VaultPickerState()
+
+    private var keyMonitor: Any?
+    var onFocusLost: (() -> Void)?
+
+    init(tool: MagicPassword) {
+        self.tool = tool
+        let hosting = NSHostingController(rootView: PasswordPickerView(tool: tool, state: state)
+                    .environment(\.locale, Locale(identifier: AppLanguage.stored.localeIdentifier)))
+        hosting.sizingOptions = []
+        let panel = NSPanel(contentViewController: hosting)
+        panel.title = AppLanguage.localized("魔法密码")
+        panel.styleMask = [.titled, .closable, .resizable, .nonactivatingPanel]
+        panel.titlebarAppearsTransparent = true
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        panel.setContentSize(NSSize(width: 460, height: 420))
+        panel.minSize = NSSize(width: 380, height: 260)
+        self.window = panel
+        super.init()
+        panel.delegate = self
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event -> NSEvent? in
+            // NSEvent 非 Sendable：先把判定结果落地，再决定是否吞掉这个事件
+            let consumed: Bool = MainActor.assumeIsolated { self?.handle(event) ?? false }
+            return consumed ? nil : event
+        }
+    }
+
+    var isVisible: Bool { window.isVisible }
+    var windowNumber: Int { window.windowNumber }
+
+    func show(phase: Phase) {
+        state.reset(phase: phase)
+        // 解锁框矮一些，候选列表高一些
+        let size = phase == .unlock ? NSSize(width: 440, height: 300) : NSSize(width: 460, height: 440)
+        var frame = window.frame
+        let top = frame.maxY
+        frame.size = size
+        frame.origin.y = top - size.height
+        window.setFrame(frame, display: true)
+
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        // 搜索框/密码框由视图里的 FocusState 通过 presentation 变化拿到焦点
+    }
+
+    func hide() {
+        guard window.isVisible else { return }
+        window.orderOut(nil)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        // 延后一拍：菜单跟踪、拖拽会短暂失焦，那时不该收
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.window.isKeyWindow else { return }
+            self.hide()
+            self.onFocusLost?()
+        }
+    }
+
+    // MARK: - 键盘
+
+    /// 返回 true 表示这个按键被吃掉（不再传给搜索框）
+    private func handle(_ event: NSEvent) -> Bool {
+        guard window.isVisible, window.isKeyWindow else { return false }
+        let entries = state.visibleEntries(tool)
+
+        switch event.keyCode {
+        case UInt16(kVK_Escape):
+            hide()
+            return true
+        case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
+            if state.phase == .unlock {
+                submitMaster()
+            } else if entries.indices.contains(state.selected) {
+                tool.choose(entries[state.selected])
+            }
+            return true
+        case UInt16(kVK_DownArrow):
+            guard state.phase == .choose, !entries.isEmpty else { return false }
+            state.selected = min(state.selected + 1, entries.count - 1)
+            return true
+        case UInt16(kVK_UpArrow):
+            guard state.phase == .choose, !entries.isEmpty else { return false }
+            state.selected = max(state.selected - 1, 0)
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 主密码解锁；成功后直接接着匹配
+    func submitMaster() {
+        guard !state.busy else { return }
+        guard !state.master.isEmpty else {
+            state.error = AppLanguage.localized("先输入主密码")
+            return
+        }
+        state.busy = true
+        let master = state.master
+        do {
+            try tool.unlock(master: master)
+            state.master = ""
+            state.error = nil
+            state.busy = false
+            tool.beginMatch()
+        } catch {
+            state.busy = false
+            state.error = error.localizedDescription
+            state.master = ""
+        }
+    }
+
+    func unlockWithBiometrics() {
+        guard !state.busy else { return }
+        state.busy = true
+        Task { [tool, state] in
+            let ok = await tool.unlockWithBiometrics()
+            state.busy = false
+            if ok {
+                state.error = nil
+                tool.beginMatch()
+            } else {
+                state.error = AppLanguage.localized("Touch ID 没通过，用主密码解锁")
+            }
+        }
+    }
+}

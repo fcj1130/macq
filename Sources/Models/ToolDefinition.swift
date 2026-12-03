@@ -25,6 +25,7 @@ extension ToolDefinition {
     static let devToolboxID = "dev-toolbox"
     static let screenshotID = "screenshot"
     static let speechToTextID = "speech-to-text"
+    static let magicPasswordID = "magic-password"
 
     /// 工具中心的全量目录。后续新工具在此注册。
     static let catalog: [ToolDefinition] = [
@@ -61,6 +62,13 @@ extension ToolDefinition {
             name: "语音转文字",
             summary: "长按快捷键说话，松手输入文字；模型自己下载、任意切换",
             icon: "mic.fill",
+            implemented: true
+        ),
+        ToolDefinition(
+            id: magicPasswordID,
+            name: "魔法密码",
+            summary: "本地加密密码库，快捷键按窗口标题或网址自动输入账号密码",
+            icon: "key.fill",
             implemented: true
         ),
         ToolDefinition(

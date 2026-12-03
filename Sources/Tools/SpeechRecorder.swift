@@ -64,20 +64,13 @@ final class SpeechRecorder: @unchecked Sendable {
 
     private let log = Logger(subsystem: "com.mymy.macq", category: "SpeechRecorder")
 
-    /// 预热：引擎常驻并持续记录环形缓冲。没有麦克风权限会返回 false。
+    /// 检查麦克风权限。注意这里**不启动引擎**：
+    /// 引擎常驻等于一直占用麦克风，macOS 会在菜单栏常亮一个麦克风指示图标。
     @discardableResult
     func prepare() -> Bool {
-        guard engine == nil else { return true }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }
-        do {
-            try startEngine()
-            state = .ready
-            return true
-        } catch {
-            state = .failed(Self.describe(error))
-            log.error("启动录音引擎失败：\(error.localizedDescription, privacy: .public)")
-            return false
-        }
+        state = .ready
+        return true
     }
 
     /// 上次 start() 并入的预热帧

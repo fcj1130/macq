@@ -78,7 +78,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.utilities
         NSPrincipalClass: NSApplication
-        NSAppleEventsUsageDescription: 「新建文件」需要在建好后选中文件并进入重命名（与系统新建文件夹一致）。
+        NSAppleEventsUsageDescription: 「新建文件」需要在建好后选中文件并进入重命名（与系统新建文件夹一致）；魔法密码要读取浏览器当前标签页网址，用来匹配对应的密码记录。
         NSScreenCaptureUsageDescription: MacQ 截图需要屏幕录制权限，用于框选区域并生成图片。
         NSMicrophoneUsageDescription: MacQ 语音转文字需要麦克风权限，用于把你说的内容转成文字。
 
