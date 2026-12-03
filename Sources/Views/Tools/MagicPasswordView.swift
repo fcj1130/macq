@@ -85,7 +85,7 @@ struct MagicPasswordView: View {
             Button(tr("删除"), role: .destructive) {
                 if let selection {
                     tool.store.delete([selection])
-                    self.selection = nil
+                    clearSelection()
                 }
             }
         } message: {
@@ -101,14 +101,16 @@ struct MagicPasswordView: View {
             draft?.tags = new.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         }
         .onChange(of: tool.store.isUnlocked) { _, unlocked in
-            if unlocked, selection == nil { selectFirstEntry() }
+            // 解锁后不自动选中任何记录：列表归列表，点哪条才展开详情
+            if unlocked { clearSelection() }
         }
     }
 
-    private func selectFirstEntry() {
-        let first = tool.store.query(search, groupID: selectedGroup).first
-        selection = first?.id
-        loadDraft()
+    /// 取消选中：详情栏收起，回到两栏形态
+    private func clearSelection() {
+        selection = nil
+        draft = nil
+        tagsText = ""
     }
 
     private func loadDraft() {
@@ -237,18 +239,22 @@ struct MagicPasswordView: View {
         .padding(24)
     }
 
-    /// 三列网格。最小宽度合计要留在详情区可用宽度之内（主窗口 880 − 侧栏 ≈ 650），
+    /// 默认两栏（分组 + 记录）；选中某条记录后才插入第三栏详情。
+    /// 最小宽度合计要留在详情区可用宽度之内（主窗口 880 − 侧栏 ≈ 650），
     /// 否则 HSplitView 会反过来要求更宽，把左侧导航挤出窗口。
     private var browser: some View {
         HSplitView {
             groupsColumn
-                .frame(minWidth: 120, idealWidth: 160, maxWidth: 240)
+                .frame(minWidth: 96, idealWidth: 128, maxWidth: 180)
             entriesColumn
-                .frame(minWidth: 170, idealWidth: 250, maxWidth: 360)
-            detailColumn
-                .frame(minWidth: 200, maxWidth: .infinity)
+                // 两栏时记录列吃掉全部剩余宽度；插入详情列后回到有上限的宽度
+                .frame(minWidth: 200, idealWidth: 260, maxWidth: selection == nil ? .infinity : 340)
+            if selection != nil {
+                detailColumn
+                    .frame(minWidth: 250, maxWidth: .infinity)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
     // MARK: - 分组列
@@ -330,7 +336,7 @@ struct MagicPasswordView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             selectedGroup = id
-            selectFirstEntry()
+            clearSelection()
         }
     }
 
@@ -348,19 +354,25 @@ struct MagicPasswordView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             Divider()
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    if list.isEmpty {
-                        Text(tr("还没有记录"))
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 24)
+            ZStack(alignment: .top) {
+                // 点列表空白处取消选中，详情栏随之收回
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { clearSelection() }
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        if list.isEmpty {
+                            Text(tr("还没有记录"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 24)
+                        }
+                        ForEach(list) { entry in
+                            entryRow(entry, selected: entry.id == selection)
+                        }
                     }
-                    ForEach(list) { entry in
-                        entryRow(entry, selected: entry.id == selection)
-                    }
+                    .padding(6)
                 }
-                .padding(6)
             }
             Divider()
             HStack(spacing: 6) {
@@ -500,7 +512,8 @@ struct MagicPasswordView: View {
                     field(tr("备注")) {
                         TextEditor(text: binding(\.notes))
                             .font(.system(size: 12))
-                            .frame(minHeight: 64)
+                            // 必须限高：TextEditor 的理想尺寸很大，会反过来把主窗口撑到整屏
+                            .frame(minHeight: 64, maxHeight: 110)
                             .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.secondary.opacity(0.25)))
                     }
 
@@ -519,15 +532,8 @@ struct MagicPasswordView: View {
                 .padding(14)
             }
         } else {
-            VStack(spacing: 8) {
-                Image(systemName: "sidebar.right")
-                    .font(.system(size: 24, weight: .light))
-                    .foregroundStyle(.tertiary)
-                Text(tr("选一条记录查看详情"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 这一栏只在有选中时才会被插入，这里基本走不到
+            EmptyView()
         }
     }
 
@@ -737,7 +743,7 @@ struct MagicPasswordView: View {
             try tool.createVault(master: masterA)
             masterA = ""
             masterB = ""
-            selectFirstEntry()
+            clearSelection()
         } catch {
             sheetError = error.localizedDescription
         }
@@ -748,7 +754,7 @@ struct MagicPasswordView: View {
             try tool.unlock(master: masterA)
             masterA = ""
             sheetError = nil
-            selectFirstEntry()
+            clearSelection()
         } catch {
             sheetError = error.localizedDescription
         }

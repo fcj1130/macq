@@ -25,8 +25,10 @@ struct MacqApp: App {
         Window("MacQ", id: "main") {
             MainView()
                 .environment(model)
-                .frame(minWidth: 880, minHeight: 560)
+                .frame(minWidth: 880, idealWidth: 1100, minHeight: 560, idealHeight: 720)
         }
+        // 首次打开按 ideal 尺寸；之后窗口尺寸由系统记住（用户拖过就听用户的）
+        .defaultSize(width: 1100, height: 720)
         .windowResizability(.contentMinSize)
         // 空的匹配集合 = 不因为「外部事件（URL）」新建窗口。
         // 否则每收到一次 macq://… （访达扩展的右键请求）就会多开一个主窗口（实测 1→2→3→4）。
