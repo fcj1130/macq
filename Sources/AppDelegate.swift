@@ -12,6 +12,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppShell.shared.install()
     }
 
+    /// 退出前释放语音引擎的 Metal 资源（不释放会在 exit 阶段断言崩溃）
+    func applicationWillTerminate(_ notification: Notification) {
+        SpeechToText.shared.releaseEngineBeforeExit()
+    }
+
     /// 关掉最后一个窗口不能退出程序。
     ///
     /// 不实现这个的话，点 ×（窗口被收起）会让进程**整个退出**——实测系统日志是

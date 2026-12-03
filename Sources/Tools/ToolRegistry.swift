@@ -15,6 +15,7 @@ enum ToolRegistry {
             ToolDefinition.magicRightClickID: model.magicRightClick,
             ToolDefinition.devToolboxID: model.devToolbox,
             ToolDefinition.screenshotID: model.screenshot,
+            ToolDefinition.speechToTextID: model.speechToText,
         ]
     }
 
@@ -32,6 +33,8 @@ enum ToolRegistry {
             DevToolboxView(tool: model.devToolbox)
         case ToolDefinition.screenshotID:
             ScreenshotView(tool: model.screenshot)
+        case ToolDefinition.speechToTextID:
+            SpeechToTextView(tool: model.speechToText)
         default:
             ContentUnavailableView(
                 AppLanguage.localized("开发中"),

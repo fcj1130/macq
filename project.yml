@@ -17,6 +17,12 @@ settings:
     DEVELOPMENT_TEAM: ""
     PROVISIONING_PROFILE_SPECIFIER: ""
     OTHER_CODE_SIGN_FLAGS: "--timestamp=none" 
+# 本地 Swift 包：transcribe.cpp 官方 Swift 绑定（语音转文字引擎）。
+# 原生推理走官方 release 的 xcframework，见 Vendor/TranscribeCpp/Package.swift。
+packages:
+  TranscribeCpp:
+    path: Vendor/TranscribeCpp
+
 targets:
   # 魔法右键的 Finder 扩展。FinderSync 扩展必须嵌在 App 的 Contents/PlugIns/
   # 且必须沙箱化；跨进程配置靠外部约定位置（见 Sources/Tools/MagicRightClickCore.swift）。
@@ -56,6 +62,7 @@ targets:
       - Resources
     dependencies:
       - target: magicRightClickFinder
+      - package: TranscribeCpp
     settings:
       base:
         PRODUCT_NAME: MacQ
@@ -73,6 +80,7 @@ targets:
         NSPrincipalClass: NSApplication
         NSAppleEventsUsageDescription: 「新建文件」需要在建好后选中文件并进入重命名（与系统新建文件夹一致）。
         NSScreenCaptureUsageDescription: MacQ 截图需要屏幕录制权限，用于框选区域并生成图片。
+        NSMicrophoneUsageDescription: MacQ 语音转文字需要麦克风权限，用于把你说的内容转成文字。
 
         # 访达扩展是沙箱进程，不能自己启动终端，只能把请求交给主程序执行
         # （见 Sources/Tools/MagicRightClickCore.swift 的 AppURL）

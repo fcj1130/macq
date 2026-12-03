@@ -35,6 +35,8 @@
 	<string>public.app-category.utilities</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>「新建文件」需要在建好后选中文件并进入重命名（与系统新建文件夹一致）。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>MacQ 语音转文字需要麦克风权限，用于把你说的内容转成文字。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSScreenCaptureUsageDescription</key>

@@ -24,6 +24,7 @@ extension ToolDefinition {
     static let magicRightClickID = "magic-right-click"
     static let devToolboxID = "dev-toolbox"
     static let screenshotID = "screenshot"
+    static let speechToTextID = "speech-to-text"
 
     /// 工具中心的全量目录。后续新工具在此注册。
     static let catalog: [ToolDefinition] = [
@@ -53,6 +54,13 @@ extension ToolDefinition {
             name: "开发者工具箱",
             summary: "快捷键唤起：JSON / Base64 / URL / 时间戳 / UUID / HTML",
             icon: "wrench.and.screwdriver",
+            implemented: true
+        ),
+        ToolDefinition(
+            id: speechToTextID,
+            name: "语音转文字",
+            summary: "长按快捷键说话，松手输入文字；模型自己下载、任意切换",
+            icon: "mic.fill",
             implemented: true
         ),
         ToolDefinition(
