@@ -646,7 +646,7 @@ struct MagicPasswordView: View {
             Section(tr("安全")) {
                 Picker(tr("闲置自动锁定"), selection: $tool.autoLockMinutes) {
                     ForEach(MagicPassword.lockPresets, id: \.self) { minutes in
-                        Text(minutes == 0 ? tr("不自动锁定") : String(format: tr("%d 分钟"), "\(minutes)")).tag(minutes)
+                        Text(minutes == 0 ? tr("不自动锁定") : String(format: tr("%d 分钟"), minutes)).tag(minutes)
                     }
                 }
                 Toggle(tr("允许 Touch ID 解锁"), isOn: $tool.biometricEnabled)
