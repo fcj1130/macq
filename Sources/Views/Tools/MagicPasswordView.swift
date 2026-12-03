@@ -34,6 +34,9 @@ struct MagicPasswordView: View {
     @State private var renameText = ""
     @State private var confirmDeleteEntry = false
     @State private var confirmDeleteGroup = false
+    /// 有未保存修改时想做的动作，等弹框选完再执行
+    @State private var pendingExit: (() -> Void)?
+    @State private var showUnsavedAlert = false
 
     private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
 
@@ -91,14 +94,27 @@ struct MagicPasswordView: View {
         } message: {
             Text(tr("删除后无法恢复。"))
         }
-        .onChange(of: selection) { _, _ in loadDraft() }
-        .onChange(of: draft) { _, new in
-            guard let new, let stored = tool.store.entry(new.id), stored != new else { return }
-            tool.store.update(new)
+        .alert(tr("有未保存的修改"), isPresented: $showUnsavedAlert) {
+            Button(tr("保存")) {
+                saveDraft()
+                runPendingExit()
+            }
+            Button(tr("不保存"), role: .destructive) { runPendingExit() }
+            Button(tr("取消"), role: .cancel) {
+                // 取消就留在原地，草稿原样保留
+                pendingExit = nil
+            }
+        } message: {
+            Text(tr("这条记录的修改还没保存，继续会丢掉。"))
         }
+        .onChange(of: selection) { _, _ in loadDraft() }
+        // 注意：draft 的改动**不**自动写库，必须点「保存」才落库（见 saveDraft）
         .onChange(of: tagsText) { _, new in
-            guard draft != nil else { return }
-            draft?.tags = new.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard var current = draft else { return }
+            let tags = new.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard current.tags != tags else { return }
+            current.tags = tags
+            draft = current
         }
         .onChange(of: tool.store.isUnlocked) { _, unlocked in
             // 解锁后不自动选中任何记录：列表归列表，点哪条才展开详情
@@ -111,6 +127,38 @@ struct MagicPasswordView: View {
         selection = nil
         draft = nil
         tagsText = ""
+    }
+
+    // MARK: - 显式保存
+
+    /// 草稿与库里那份不一致才算有改动
+    private var hasUnsavedChanges: Bool {
+        guard let draft, let stored = tool.store.entry(draft.id) else { return false }
+        return stored != draft
+    }
+
+    private func saveDraft() {
+        guard let draft else { return }
+        tool.store.update(draft)
+        tool.store.saveNow()
+        // 回读库里的值：update 会补 updatedAt、规范化标签，不回读的话按钮会一直亮着
+        self.draft = tool.store.entry(draft.id)
+    }
+
+    /// 离开当前编辑（切记录 / 切分组 / 切页 / 锁库）前先拦一道
+    private func confirmDiscard(_ action: @escaping () -> Void) {
+        guard hasUnsavedChanges else {
+            action()
+            return
+        }
+        pendingExit = action
+        showUnsavedAlert = true
+    }
+
+    private func runPendingExit() {
+        let action = pendingExit
+        pendingExit = nil
+        action?()
     }
 
     private func loadDraft() {
@@ -128,7 +176,10 @@ struct MagicPasswordView: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            Picker("", selection: $page) {
+            Picker("", selection: Binding(
+                get: { page },
+                set: { next in confirmDiscard { page = next } }
+            )) {
                 Text(tr("密码库")).tag(Page.vault)
                 Text(tr("设置")).tag(Page.settings)
             }
@@ -142,7 +193,12 @@ struct MagicPasswordView: View {
                 Label(tr("已解锁"), systemImage: "lock.open")
                     .font(.caption)
                     .foregroundStyle(.green)
-                Button(tr("立即锁定")) { tool.store.lock() }
+                Button(tr("立即锁定")) {
+                    confirmDiscard {
+                        tool.store.lock()
+                        clearSelection()
+                    }
+                }
             } else if tool.store.hasVault {
                 Label(tr("已锁定"), systemImage: "lock.fill")
                     .font(.caption)
@@ -335,8 +391,10 @@ struct MagicPasswordView: View {
         .foregroundStyle(selected ? Color.white : Color.primary)
         .contentShape(Rectangle())
         .onTapGesture {
-            selectedGroup = id
-            clearSelection()
+            confirmDiscard {
+                selectedGroup = id
+                clearSelection()
+            }
         }
     }
 
@@ -358,7 +416,7 @@ struct MagicPasswordView: View {
                 // 点列表空白处取消选中，详情栏随之收回
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture { clearSelection() }
+                    .onTapGesture { confirmDiscard { clearSelection() } }
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         if list.isEmpty {
@@ -377,12 +435,14 @@ struct MagicPasswordView: View {
             Divider()
             HStack(spacing: 6) {
                 Button {
-                    let group = selectedGroup ?? tool.store.defaultGroupID
-                    let entry = tool.store.addEntry(in: group)
-                    page = .vault
-                    search = ""
-                    selection = entry.id
-                    loadDraft()
+                    confirmDiscard {
+                        let group = selectedGroup ?? tool.store.defaultGroupID
+                        let entry = tool.store.addEntry(in: group)
+                        page = .vault
+                        search = ""
+                        selection = entry.id
+                        loadDraft()
+                    }
                 } label: {
                     Image(systemName: "plus")
                 }
@@ -421,8 +481,10 @@ struct MagicPasswordView: View {
         .foregroundStyle(selected ? Color.white : Color.primary)
         .contentShape(Rectangle())
         .onTapGesture {
-            selection = entry.id
-            loadDraft()
+            confirmDiscard {
+                selection = entry.id
+                loadDraft()
+            }
         }
         .contextMenu {
             Button(tr("输入到前台 app")) { tool.choose(entry) }
@@ -450,6 +512,12 @@ struct MagicPasswordView: View {
                         Text(entry.title.isEmpty ? tr("未命名") : entry.title)
                             .font(.system(size: 14, weight: .semibold))
                         Spacer()
+                        if hasUnsavedChanges {
+                            Button(tr("保存")) { saveDraft() }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .keyboardShortcut("s", modifiers: .command)
+                        }
                         Button {
                             tool.choose(entry)
                         } label: {
