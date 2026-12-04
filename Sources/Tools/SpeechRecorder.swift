@@ -64,8 +64,6 @@ final class SpeechRecorder: @unchecked Sendable {
     private var latestLevel: Float = 0
     /// 音量上报定时器（主线程，20Hz）
     private var levelTimer: Timer?
-    /// 延迟释放引擎的任务
-    private var shutdownWork: DispatchWorkItem?
 
     private let log = Logger(subsystem: "com.mymy.macq", category: "SpeechRecorder")
 
@@ -92,24 +90,8 @@ final class SpeechRecorder: @unchecked Sendable {
         return liveSamples
     }
 
-    /// 延迟释放引擎：松手后不立刻销毁，避免连续按热键时反复创建 AVAudioEngine。
-    /// 反复创建/销毁 CoreAudio 引擎会抖动 IOProc 与线程，实测连续三次就可能出问题。
-    func scheduleShutdown(after delay: TimeInterval = 20) {
-        shutdownWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.shutdown() }
-        shutdownWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    /// 取消待执行的释放（又要开始录音了）
-    func cancelScheduledShutdown() {
-        shutdownWork?.cancel()
-        shutdownWork = nil
-    }
-
     /// 停止预热（关闭工具时调用，释放麦克风）
     func shutdown() {
-        cancelScheduledShutdown()
         stopEngine()
         state = .stopped
     }
@@ -117,7 +99,6 @@ final class SpeechRecorder: @unchecked Sendable {
     /// 按下热键：开始收集，并把预热缓冲接到最前面
     @discardableResult
     func start() -> Bool {
-        cancelScheduledShutdown()
         if engine == nil {
             guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
                 state = .failed("没有麦克风权限")

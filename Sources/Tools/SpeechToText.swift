@@ -381,10 +381,10 @@ final class SpeechToText: ToggleableTool {
         frameFeed = nil
         recorder.onFrame = nil
         let pcm = recorder.stop()
-        // 音频已经拿到手，识别不需要麦克风了。但不立刻销毁引擎：
-        // 连续按热键会反复创建 AVAudioEngine，20 秒无操作才释放。
-        // （20 秒后麦克风的系统指示图标会自动消失）
-        defer { recorder.scheduleShutdown() }
+        // 音频已经拿到手，识别不需要麦克风了：立刻停引擎并销毁。
+        // 留着一会儿虽然能省掉下次重建的开销，但会让系统继续认为麦克风被占用，
+        // 菜单栏的麦克风指示图标迟迟不灭。
+        defer { recorder.shutdown() }
 
         // 少于 0.1 秒当误触。必须用实时帧数：pcm 里还含 450ms 预热，
         // 拿 pcm.count 判的话「一按就松」永远算够长，会把环境音送去识别。
