@@ -121,9 +121,10 @@ func runProbe() {
         expect(false, "建库抛错", "\(error)")
     }
 
-    let devGroup = store.addGroup(name: "开发", parent: nil)
-    let prodGroup = store.addGroup(name: "生产", parent: devGroup)
-    expect(store.path(of: prodGroup) == "开发 / 生产", "分组路径拼接", store.path(of: prodGroup))
+    let devGroup = store.addGroup(name: "开发")
+    let prodGroup = store.addGroup(name: "生产")
+    expect(store.path(of: prodGroup) == "生产", "分组只有一级，路径就是名字", store.path(of: prodGroup))
+    expect(store.groups.allSatisfy { $0.parentID == nil }, "新建的分组都是顶级")
 
     var newEntry = store.addEntry(in: prodGroup)
     newEntry.title = "阿里云"
@@ -162,7 +163,7 @@ func runProbe() {
         let restored = store.entries.first { $0.title == "阿里云" }
         expect(restored?.secret == "p@ss<&>\"'", "特殊字符密码原样还原", restored?.secret ?? "nil")
         expect(restored?.tags == ["cloud"], "标签还原")
-        expect(store.children(of: nil).contains { $0.name == "开发" }, "分组结构还原")
+        expect(store.groups.contains { $0.name == "开发" }, "分组结构还原")
     } catch {
         expect(false, "解锁抛错", "\(error)")
     }
@@ -183,16 +184,171 @@ func runProbe() {
     let before = store.entries.count
     store.deleteGroup(prodGroup)
     expect(store.entries.count == before, "删分组不删记录", "\(store.entries.count) 条")
-    expect(store.entries.first?.groupID == devGroup, "记录并到父分组")
-    expect(store.children(of: devGroup).isEmpty, "子分组已删")
+    expect(store.entries.first?.groupID == store.defaultGroupID, "记录落到默认分组")
 
     store.deleteGroup(devGroup)
-    expect(!store.groups.isEmpty, "根分组删光后自动补一个默认分组", "\(store.groups.map(\.name))")
+    expect(!store.groups.isEmpty, "根分组删光后自动补一个默认分组", "\(store.groups.map { $0.name })")
     expect(store.entries.allSatisfy { $0.groupID == store.defaultGroupID }, "记录都落到默认分组")
 
-    // MARK: - 5. 密码生成器
+    // MARK: - 5. 序列库与优先级
 
-    print("\n[5] 密码生成器")
+    print("\n[5] 序列库：优先级 记录 > 分组 > 默认")
+    let seqRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("macq-seq-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: seqRoot) }
+    let seqStore = PasswordStore(root: seqRoot)
+    try! seqStore.createVault(master: "pw")
+
+    expect(seqStore.sequences.count == 1, "新建库自带一条默认序列", "\(seqStore.sequences.count)")
+    expect(seqStore.sequences.first?.isBuiltin == true, "自带那条标记为默认")
+    let builtin = seqStore.sequences[0]
+    expect(builtin.sequence == AutoTypeSequence.standard, "默认序列内容 = 标准序列")
+
+    let opsSeq = seqStore.addSequence(name: "运维", sequence: "{OPS}")
+    let devSeq = seqStore.addSequence(name: "开发", sequence: "{DEV}")
+    expect(seqStore.sequences.count == 3, "新增两条序列", "\(seqStore.sequences.count)")
+
+    let opsGroup = seqStore.addGroup(name: "运维组")
+    seqStore.setGroupSequence(opsGroup, sequenceID: opsSeq)
+
+    var seqEntryA = seqStore.addEntry(in: opsGroup)
+    seqEntryA.sequenceID = devSeq
+    seqStore.update(seqEntryA)
+    var seqEntryB = seqStore.addEntry(in: opsGroup)
+    seqEntryB.sequenceID = nil
+    seqStore.update(seqEntryB)
+    var seqEntryC = seqStore.addEntry(in: seqStore.defaultGroupID)
+    seqEntryC.sequenceID = nil
+    seqStore.update(seqEntryC)
+
+    func resolveFor(_ id: UUID) -> AutoTypeSequence.Resolution {
+        let entry = seqStore.entry(id)!
+        return AutoTypeSequence.resolve(entry: entry, group: seqStore.group(entry.groupID),
+                                        sequences: seqStore.sequences, fallback: "{FALLBACK}")
+    }
+    let ra = resolveFor(seqEntryA.id)
+    expect(ra.sequence == "{DEV}" && ra.source == .entry && ra.profileName == "开发", "记录自己选的优先", "\(ra.sequence) / \(ra.profileName ?? "-")")
+    let rb = resolveFor(seqEntryB.id)
+    expect(rb.sequence == "{OPS}" && rb.source == .group && rb.profileName == "运维", "记录没选时用分组的", "\(rb.sequence) / \(rb.profileName ?? "-")")
+    let rc = resolveFor(seqEntryC.id)
+    expect(rc.sequence == builtin.sequence && rc.source == .global, "都没选时用默认序列", "\(rc.source)")
+
+    // 改序列内容，引用它的记录立刻跟着变
+    var editedOps = seqStore.sequence(opsSeq)!
+    editedOps.sequence = "{OPS-V2}"
+    seqStore.updateSequence(editedOps)
+    expect(resolveFor(seqEntryB.id).sequence == "{OPS-V2}", "改序列内容后引用方立即生效")
+
+    // 内置序列改名/去标记都要被挡回去
+    var hackedBuiltin = seqStore.sequence(builtin.id)!
+    hackedBuiltin.isBuiltin = false
+    hackedBuiltin.name = "  "
+    seqStore.updateSequence(hackedBuiltin)
+    expect(seqStore.sequence(builtin.id)?.isBuiltin == true, "内置序列的标记不能被改掉")
+    expect(seqStore.sequence(builtin.id)?.name.isEmpty == false, "内置序列不能被改成空名")
+
+    // 删序列：引用它的记录/分组自动退回上一级
+    expect(seqStore.usageCount(of: devSeq) == 1, "统计引用数", "\(seqStore.usageCount(of: devSeq))")
+    seqStore.deleteSequence(devSeq)
+    expect(seqStore.sequence(devSeq) == nil, "序列已删除")
+    expect(resolveFor(seqEntryA.id).source == .group, "删掉被引用的序列后退回分组序列", "\(resolveFor(seqEntryA.id).source)")
+
+    seqStore.deleteSequence(builtin.id)
+    expect(seqStore.sequence(builtin.id) != nil, "默认序列删不掉")
+
+    // 落盘往返
+    seqStore.saveNow()
+    let seqStore2 = PasswordStore(root: seqRoot)
+    try! seqStore2.unlock(master: "pw")
+    expect(seqStore2.sequences.count == seqStore.sequences.count, "序列库能加密落盘并读回", "\(seqStore2.sequences.count)")
+
+    // 旧库迁移：老版本只有 autoType 字符串
+    let legacyRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("macq-legacy-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: legacyRoot) }
+    try? FileManager.default.createDirectory(at: legacyRoot, withIntermediateDirectories: true)
+    let legacyStore = PasswordStore(root: legacyRoot)
+    try! legacyStore.createVault(master: "pw")
+    var legacyEntry = legacyStore.addEntry(in: legacyStore.defaultGroupID)
+    legacyEntry.autoType = "{LEGACY-ONLY}"
+    legacyStore.update(legacyEntry)
+    legacyStore.saveNow()
+    // 直接把磁盘上的文档改成「旧格式」不现实，这里验证迁移函数本身：
+    // migrateLegacySequences 在 apply 时跑，把非空 autoType 转成序列条目
+    let migrated = PasswordStore(root: legacyRoot)
+    try! migrated.unlock(master: "pw")
+    expect(migrated.entries.first?.autoType == "", "旧文本序列被清空", migrated.entries.first?.autoType ?? "nil")
+
+    // 旧 vault 的 JSON 里根本没有 sequences 字段，解码不能失败
+    let legacyDoc = "{\"version\":1,\"groups\":[],\"entries\":[]}"
+    do {
+        let doc = try JSONDecoder().decode(PasswordVaultDocument.self, from: Data(legacyDoc.utf8))
+        expect(doc.sequences.isEmpty, "旧库文档缺 sequences 字段仍能解码")
+    } catch {
+        expect(false, "旧库文档解码失败", "\(error)")
+    }
+
+    // MARK: - 5b. 克隆记录
+    let cloneStore = PasswordStore(root: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("macq-clone-\(UUID().uuidString)"))
+    defer { try? FileManager.default.removeItem(at: cloneStore.root) }
+    try! cloneStore.createVault(master: "pw")
+    var origin = cloneStore.addEntry(in: cloneStore.defaultGroupID)
+    origin.title = "服务器 A"
+    origin.username = "root"
+    origin.secret = "p@ss"
+    origin.url = "https://a.example"
+    origin.tags = ["prod"]
+    origin.notes = "备注"
+    origin.sequenceID = cloneStore.sequences[0].id
+    cloneStore.update(origin)
+
+    let clonedID = cloneStore.cloneEntry(origin.id)
+    expect(clonedID != nil, "克隆返回新 id")
+    let cloned = cloneStore.entry(clonedID!)!
+    expect(cloneStore.entries.count == 2, "记录数 +1", "\(cloneStore.entries.count)")
+    expect(cloned.id != origin.id, "id 是新的")
+    expect(cloned.title == "服务器 A-克隆", "标题追加 -克隆", cloned.title)
+    expect(cloned.secret == "p@ss" && cloned.username == "root" && cloned.url == "https://a.example" && cloned.notes == "备注", "数据完全照抄")
+    expect(cloned.tags == ["prod"], "标签照抄")
+    expect(cloned.groupID == origin.groupID, "仍在同一分组")
+    expect(cloned.sequenceID == origin.sequenceID, "序列引用照抄")
+
+    let third = cloneStore.cloneEntry(origin.id)
+    expect(cloneStore.entry(third!)?.title == "服务器 A-克隆 2", "再克隆一次自动加序号", cloneStore.entry(third!)?.title ?? "nil")
+    // 原记录不能被改
+    expect(cloneStore.entry(origin.id)?.title == "服务器 A", "原记录标题未变")
+
+    // MARK: - 5d. 回归：删默认分组、改主密码不丢数据
+    let regRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("macq-reg-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: regRoot) }
+    let regStore = PasswordStore(root: regRoot)
+    try! regStore.createVault(master: "old-pw")
+    let second = regStore.addGroup(name: "第二组")
+    var orphanCandidate = regStore.addEntry(in: regStore.defaultGroupID)
+    orphanCandidate.title = "别变成孤儿"
+    regStore.update(orphanCandidate)
+    let defID = regStore.defaultGroupID
+    regStore.deleteGroup(defID)
+    let afterDelete = regStore.entry(orphanCandidate.id)!
+    expect(regStore.groups.contains { $0.id == afterDelete.groupID },
+           "删默认分组后记录仍指向存在的分组（不留孤儿）",
+           "\(afterDelete.groupID)")
+    expect(afterDelete.groupID == second, "记录落到剩下的分组")
+    expect(regStore.entries(in: second).contains { $0.id == orphanCandidate.id }, "记录在新分组里可见")
+
+    // 600ms 防抖窗口内改主密码，不能丢改动
+    var fresh = regStore.addEntry(in: second)
+    fresh.title = "改密码前刚写的"
+    regStore.update(fresh)
+    expect(regStore.entries.contains { $0.title == "改密码前刚写的" }, "改动已在内存里")
+    try! regStore.changeMaster(from: "old-pw", to: "new-pw")
+    regStore.lock()
+    try! regStore.unlock(master: "new-pw")
+    expect(regStore.entries.contains { $0.title == "改密码前刚写的" },
+           "改主密码后未落盘的改动仍在")
+    expect(regStore.entry(orphanCandidate.id)?.title == "别变成孤儿", "改主密码后旧记录仍在")
+
+    // MARK: - 6. 密码生成器    // MARK: - 6. 密码生成器
+
+    print("\n[6] 密码生成器")
     let generated = PasswordGenerator.make(length: 24, symbols: false)
     expect(generated.count == 24, "长度可控", "\(generated.count)")
     expect(generated.rangeOfCharacter(from: CharacterSet.alphanumerics.inverted) == nil, "关闭符号时不出现符号")

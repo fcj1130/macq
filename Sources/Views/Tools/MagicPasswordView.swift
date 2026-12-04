@@ -7,7 +7,7 @@ struct MagicPasswordView: View {
     @AppStorage(AppLanguage.storageKey) private var languageRaw = AppLanguage.systemLanguage.rawValue
 
     private enum Page: String, CaseIterable, Identifiable {
-        case vault, settings
+        case vault, sequences, settings
         var id: String { rawValue }
     }
 
@@ -33,6 +33,8 @@ struct MagicPasswordView: View {
     @State private var renameTarget: UUID?
     @State private var renameText = ""
     @State private var confirmDeleteEntry = false
+    /// 点骰子后先弹框确认，这里存着「确认后就写进去」的新密码
+    @State private var pendingSecret = ""
     @State private var confirmDeleteGroup = false
     /// 草稿是否有未保存改动（缓存成状态，避免依赖实时读取 store 的时机）
     @State private var unsaved = false
@@ -49,6 +51,7 @@ struct MagicPasswordView: View {
             Divider()
             switch page {
             case .vault: vaultPage
+            case .sequences: sequencesPage
             case .settings: settingsPage
             }
         }
@@ -57,8 +60,7 @@ struct MagicPasswordView: View {
             TextField(tr("分组名称"), text: $newGroupName)
             Button(tr("取消"), role: .cancel) { newGroupName = "" }
             Button(tr("创建")) {
-                let parent = selectedGroup
-                let id = tool.store.addGroup(name: newGroupName, parent: parent)
+                let id = tool.store.addGroup(name: newGroupName)
                 newGroupName = ""
                 selectedGroup = id
             }
@@ -84,6 +86,18 @@ struct MagicPasswordView: View {
             }
         } message: {
             Text(tr("分组下的记录不会删除，会并到上一级分组。"))
+        }
+        .alert(tr("生成随机密码"), isPresented: Binding(
+            get: { !pendingSecret.isEmpty },
+            set: { if !$0 { pendingSecret = "" } }
+        )) {
+            Button(tr("取消"), role: .cancel) { pendingSecret = "" }
+            Button(tr("替换密码")) {
+                draft?.secret = pendingSecret
+                pendingSecret = ""
+            }
+        } message: {
+            Text(String(format: tr("将把当前密码替换为：%@"), pendingSecret))
         }
         .alert(tr("删除这条记录"), isPresented: $confirmDeleteEntry) {
             Button(tr("取消"), role: .cancel) {}
@@ -191,11 +205,12 @@ struct MagicPasswordView: View {
                 set: { next in confirmDiscard { page = next } }
             )) {
                 Text(tr("密码库")).tag(Page.vault)
+                Text(tr("自动序列")).tag(Page.sequences)
                 Text(tr("设置")).tag(Page.settings)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 180)
+            .frame(width: 260)
 
             Spacer()
 
@@ -205,7 +220,7 @@ struct MagicPasswordView: View {
                     .foregroundStyle(.green)
                 Button(tr("立即锁定")) {
                     confirmDiscard {
-                        tool.store.lock()
+                        tool.lockVault()
                         clearSelection()
                     }
                 }
@@ -228,12 +243,31 @@ struct MagicPasswordView: View {
 
     @ViewBuilder
     private var vaultPage: some View {
-        if !tool.store.hasVault {
-            createPanel
-        } else if !tool.store.isUnlocked {
-            unlockPanel
-        } else {
-            browser
+        VStack(spacing: 0) {
+            // 保存失败必须看得见，否则用户以为存下了
+            if let message = tool.store.lastError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(message)
+                        .font(.system(size: 11))
+                        .textSelection(.enabled)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange)
+            }
+            Group {
+                if !tool.store.hasVault {
+                    createPanel
+                } else if !tool.store.isUnlocked {
+                    unlockPanel
+                } else {
+                    browser
+                }
+            }
         }
     }
 
@@ -330,7 +364,10 @@ struct MagicPasswordView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     groupRow(id: nil, name: tr("全部记录"), icon: "tray.full", depth: 0)
-                    groupRows(parent: nil, depth: 0)
+                    // 分组只有一级，直接平铺
+                    ForEach(flatGroups) { group in
+                        groupRow(id: group.id, name: group.name, icon: group.icon, depth: 0)
+                    }
                 }
                 .padding(6)
             }
@@ -367,21 +404,11 @@ struct MagicPasswordView: View {
         }
     }
 
-    /// 递归渲染分组树。返回 AnyView 是必须的：`some View` 会形成自引用的不透明类型，编译不过。
-    private func groupRows(parent: UUID?, depth: Int) -> AnyView {
-        AnyView(
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(tool.store.children(of: parent)) { group in
-                    groupRow(id: group.id, name: group.name, icon: group.icon, depth: depth)
-                    groupRows(parent: group.id, depth: depth + 1)
-                }
-            }
-        )
-    }
-
     private func groupRow(id: UUID?, name: String, icon: String, depth: Int) -> some View {
         let selected = selectedGroup == id
         let count = tool.store.entries(in: id).count
+        let currentSequence = id.flatMap { tool.store.group($0) }?.sequenceID
+        let hasSequence = currentSequence != nil
         return HStack(spacing: 5) {
             Image(systemName: icon)
                 .font(.system(size: 11))
@@ -389,6 +416,13 @@ struct MagicPasswordView: View {
             Text(name)
                 .font(.system(size: 12))
                 .lineLimit(1)
+            // 这个分组自带输入序列时给个小标记，鼠标停上去能看到是哪条
+            if hasSequence {
+                Image(systemName: "text.badge.checkmark")
+                    .font(.system(size: 9))
+                    .foregroundStyle(selected ? Color.white.opacity(0.85) : Color.accentColor)
+                    .help(tool.store.sequence(currentSequence)?.name ?? "")
+            }
             Spacer(minLength: 2)
             Text("\(count)")
                 .font(.system(size: 10))
@@ -406,6 +440,29 @@ struct MagicPasswordView: View {
                 clearSelection()
             }
         }
+        .contextMenu {
+            if let id {
+                Menu(tr("输入序列")) {
+                    // 用 Toggle 而不是 Button+Label：macOS 的系统菜单只承认 Toggle 的勾选状态，
+                    // Button 的图标会被丢掉，看起来就像"没有选中项"。
+                    Toggle(isOn: Binding(
+                        get: { currentSequence == nil },
+                        set: { on in if on { tool.store.setGroupSequence(id, sequenceID: nil) } }
+                    )) {
+                        Text(tr("继承（默认序列）"))
+                    }
+                    Divider()
+                    ForEach(tool.store.sequences) { profile in
+                        Toggle(isOn: Binding(
+                            get: { currentSequence == profile.id },
+                            set: { on in if on { tool.store.setGroupSequence(id, sequenceID: profile.id) } }
+                        )) {
+                            Text(profile.name)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - 记录列
@@ -413,6 +470,31 @@ struct MagicPasswordView: View {
     private var entriesColumn: some View {
         let list = tool.store.query(search, groupID: selectedGroup)
         return VStack(spacing: 0) {
+            // 顶部常驻一行：当前分组用的是哪条序列，不用去右键菜单里猜
+            if let group = selectedGroup.flatMap({ tool.store.group($0) }) {
+                HStack(spacing: 4) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                    Text(group.name)
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                    Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
+                    Image(systemName: "text.badge.checkmark")
+                        .font(.system(size: 9))
+                        .foregroundStyle(tool.store.sequence(group.sequenceID) == nil ? Color.secondary : Color.accentColor)
+                    Text(tool.store.sequence(group.sequenceID)?.name ?? tr("继承默认序列"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(tool.store.sequence(group.sequenceID) == nil ? Color.secondary : Color.accentColor)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.06))
+                Divider()
+            }
             HStack(spacing: 5) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.system(size: 11))
                 TextField(tr("搜索"), text: $search)
@@ -500,6 +582,14 @@ struct MagicPasswordView: View {
             Button(tr("输入到前台 app")) { tool.choose(entry) }
             Button(tr("复制密码")) { copy(entry.secret) }
             Button(tr("复制用户名")) { copy(entry.username) }
+            Divider()
+            Button(tr("克隆这条记录")) {
+                guard let newID = tool.store.cloneEntry(entry.id) else { return }
+                confirmDiscard {
+                    selection = newID
+                    loadDraft()
+                }
+            }
         }
     }
 
@@ -553,11 +643,11 @@ struct MagicPasswordView: View {
                     }
 
                     field(tr("标题")) {
-                        TextField(tr("标题"), text: binding(\.title))
+                        TextField(tr("标题"), text: binding(\.title, or: ""))
                     }
                     field(tr("用户名")) {
                         HStack(spacing: 6) {
-                            TextField(tr("用户名"), text: binding(\.username))
+                            TextField(tr("用户名"), text: binding(\.username, or: ""))
                             Button { copy(entry.username) } label: { Image(systemName: "doc.on.doc") }
                                 .buttonStyle(.borderless)
                         }
@@ -566,9 +656,9 @@ struct MagicPasswordView: View {
                         HStack(spacing: 6) {
                             Group {
                                 if reveal {
-                                    TextField(tr("密码"), text: binding(\.secret))
+                                    TextField(tr("密码"), text: binding(\.secret, or: ""))
                                 } else {
-                                    SecureField(tr("密码"), text: binding(\.secret))
+                                    SecureField(tr("密码"), text: binding(\.secret, or: ""))
                                 }
                             }
                             .font(.system(size: 12, design: .monospaced))
@@ -577,7 +667,8 @@ struct MagicPasswordView: View {
                             }
                             .buttonStyle(.borderless)
                             Button {
-                                draft?.secret = PasswordGenerator.make()
+                                // 生成会直接覆盖现有密码，先让用户看一眼
+                                pendingSecret = PasswordGenerator.make()
                             } label: {
                                 Image(systemName: "dice")
                             }
@@ -589,13 +680,13 @@ struct MagicPasswordView: View {
                     }
                     strengthBar(entry.secret)
                     field(tr("网址")) {
-                        TextField("https://", text: binding(\.url))
+                        TextField("https://", text: binding(\.url, or: ""))
                     }
                     field(tr("标签")) {
                         TextField(tr("用逗号分隔"), text: $tagsText)
                     }
                     field(tr("分组")) {
-                        Picker("", selection: binding(\.groupID)) {
+                        Picker("", selection: binding(\.groupID, or: tool.store.defaultGroupID)) {
                             ForEach(flatGroups, id: \.id) { group in
                                 Text(tool.store.path(of: group.id)).tag(group.id)
                             }
@@ -603,22 +694,26 @@ struct MagicPasswordView: View {
                         .labelsHidden()
                     }
                     field(tr("备注")) {
-                        TextEditor(text: binding(\.notes))
+                        TextEditor(text: binding(\.notes, or: ""))
                             .font(.system(size: 12))
                             // 必须限高：TextEditor 的理想尺寸很大，会反过来把主窗口撑到整屏
                             .frame(minHeight: 64, maxHeight: 110)
                             .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.secondary.opacity(0.25)))
                     }
 
-                    DisclosureGroup(tr("这条记录的自定义输入序列")) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            TextField(AutoTypeSequence.standard, text: binding(\.autoType))
-                                .font(.system(size: 11, design: .monospaced))
-                                .textFieldStyle(.roundedBorder)
-                            Text(String(format: tr("留空表示用默认序列：%@"), tool.defaultSequence))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                    // 不折叠：选序列和预览直接铺开，少一次点击
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(tr("自动输入序列"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: binding(\.sequenceID, or: nil)) {
+                            Text(tr("继承（分组序列 → 默认序列）")).tag(UUID?.none)
+                            ForEach(tool.store.sequences) { profile in
+                                Text(profile.name).tag(UUID?.some(profile.id))
+                            }
                         }
+                        .labelsHidden()
+                        sequencePreview(entry)
                     }
                     .font(.system(size: 12))
                 }
@@ -634,9 +729,58 @@ struct MagicPasswordView: View {
         tool.store.groups.sorted { tool.store.path(of: $0.id).localizedStandardCompare(tool.store.path(of: $1.id)) == .orderedAscending }
     }
 
-    private func binding<T>(_ keyPath: WritableKeyPath<PasswordEntry, T>) -> Binding<T> {
+    /// 把这条记录最终会执行的序列翻译成步骤列表。
+    /// 排查「输入不对」时看这里：值是不是空的、TAB 有几个、顺序对不对，一眼可见。
+    @ViewBuilder
+    private func sequencePreview(_ entry: PasswordEntry) -> some View {
+        let resolved = AutoTypeSequence.resolve(
+            entry: entry,
+            group: tool.store.group(entry.groupID),
+            sequences: tool.store.sequences,
+            fallback: tool.defaultSequence
+        )
+        let steps = AutoTypeSequence.describe(
+            AutoTypeSequence.events(resolved.sequence, entry: entry, groupName: tool.store.path(of: entry.groupID))
+        )
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Text(tr("执行预览"))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(resolved.profileName.map { "\(tr("来源"))：\(tr(resolved.source.label)) · \($0)" }
+                     ?? "\(tr("来源"))：\(tr(resolved.source.label))")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(resolved.source == .entry ? Color.accentColor : Color.secondary)
+            }
+            if steps.isEmpty {
+                Text(tr("（序列为空）"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+            }
+            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                HStack(spacing: 5) {
+                    Text("\(index + 1).")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                    Text(step)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(step == tr("（空值）") ? .orange : .secondary)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(6)
+        .background(RoundedRectangle(cornerRadius: 5).fill(Color.secondary.opacity(0.08)))
+    }
+
+    /// 详情表单的绑定。
+    ///
+    /// 必须带兜底值：macOS 的输入框在结束编辑时（controlTextDidEndEditing）会再读一次 get，
+    /// 而那一刻用户可能已经点了别处、draft 被置回 nil。之前这里是强制解包，直接 SIGTRAP 崩溃。
+    private func binding<T>(_ keyPath: WritableKeyPath<PasswordEntry, T>, or fallback: T) -> Binding<T> {
         Binding(
-            get: { draft?[keyPath: keyPath] ?? (draft?[keyPath: keyPath])! },
+            get: { draft?[keyPath: keyPath] ?? fallback },
             set: { draft?[keyPath: keyPath] = $0 }
         )
     }
@@ -685,6 +829,130 @@ struct MagicPasswordView: View {
 
     // MARK: - 设置页面
 
+    // MARK: - 自动序列页
+
+    private var sequencesPage: some View {
+        VStack(spacing: 0) {
+            if !tool.store.isUnlocked {
+                VStack(spacing: 10) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text(tr("先解锁密码库才能管理自动序列"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Button(tr("回到密码库解锁")) { page = .vault }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(spacing: 10) {
+                        Text(tr("记录或分组选用这里的序列。优先级：记录选的 > 分组选的 > 默认序列。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(tool.store.sequences) { profile in
+                            sequenceCard(profile)
+                        }
+                    }
+                    .padding(14)
+                }
+                Divider()
+                HStack(spacing: 8) {
+                    Button {
+                        _ = tool.store.addSequence(name: "", sequence: "")
+                    } label: {
+                        Label(tr("新建序列"), systemImage: "plus")
+                    }
+                    .controlSize(.small)
+                    Spacer()
+                    Text("\(tool.store.sequences.count)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(8)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sequenceCard(_ profile: AutoTypeProfile) -> some View {
+        let used = tool.store.usageCount(of: profile.id)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                TextField(tr("序列名称"), text: sequenceNameBinding(profile.id))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                if profile.isBuiltin {
+                    Text(tr("默认"))
+                        .font(.system(size: 9))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.18)))
+                }
+                Spacer()
+                if used > 0 {
+                    Text(String(format: tr("%@ 处引用"), "\(used)"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+                Button {
+                    tool.store.deleteSequence(profile.id)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .disabled(profile.isBuiltin)
+                .help(profile.isBuiltin ? tr("默认序列不能删除") : tr("删除这条序列"))
+            }
+            TextField(AutoTypeSequence.standard, text: sequenceTextBinding(profile.id))
+                .font(.system(size: 11, design: .monospaced))
+                .textFieldStyle(.roundedBorder)
+            // 解析预览：确认这条序列会做什么
+            let steps = AutoTypeSequence.describe(
+                AutoTypeSequence.events(profile.sequence, entry: previewEntry, groupName: "")
+            )
+            Text(steps.joined(separator: " → "))
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .textSelection(.enabled)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+    }
+
+    /// 预览用一条临时记录，只为了把占位符展开成看得懂的文字
+    private var previewEntry: PasswordEntry {
+        var entry = PasswordEntry(groupID: tool.store.defaultGroupID)
+        entry.username = tr("用户名")
+        entry.secret = tr("密码")
+        return entry
+    }
+
+    private func sequenceNameBinding(_ id: UUID) -> Binding<String> {
+        Binding(
+            get: { tool.store.sequence(id)?.name ?? "" },
+            set: { name in
+                guard var profile = tool.store.sequence(id) else { return }
+                profile.name = name
+                tool.store.updateSequence(profile)
+            }
+        )
+    }
+
+    private func sequenceTextBinding(_ id: UUID) -> Binding<String> {
+        Binding(
+            get: { tool.store.sequence(id)?.sequence ?? "" },
+            set: { text in
+                guard var profile = tool.store.sequence(id) else { return }
+                profile.sequence = text
+                tool.store.updateSequence(profile)
+            }
+        )
+    }
+
     private var settingsPage: some View {
         @Bindable var tool = tool
         return Form {
@@ -719,24 +987,16 @@ struct MagicPasswordView: View {
             }
 
             Section {
-                TextField("", text: $tool.defaultSequence)
-                    .font(.system(size: 12, design: .monospaced))
-                    .textFieldStyle(.roundedBorder)
-                HStack {
-                    Menu(tr("插入示例")) {
-                        ForEach(AutoTypeSequence.presets, id: \.sequence) { preset in
-                            Button(preset.name) { tool.defaultSequence = preset.sequence }
-                        }
-                        Divider()
-                        Button(tr("恢复默认")) { tool.defaultSequence = AutoTypeSequence.standard }
-                    }
-                    .frame(width: 130)
-                    Spacer()
-                }
+                Text(tool.store.builtinSequence?.sequence ?? tool.defaultSequence)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(tr("在「自动序列」里编辑")) { page = .sequences }
+                    .controlSize(.small)
             } header: {
                 Text(tr("默认输入序列"))
             } footer: {
-                Text(tr("占位符：{USERNAME} {PASSWORD} {TITLE} {URL} {NOTES} {TAGS} {GROUP}；按键：{TAB} {ENTER} {SPACE} {BACKSPACE} {ESC} {CLEAR} {DELAY 200}。"))
+                Text(tr("默认序列就是序列库里的那一条。占位符：{USERNAME} {PASSWORD} {TITLE} {URL} {NOTES} {TAGS} {GROUP}；按键：{TAB} {ENTER} {SPACE} {BACKSPACE} {ESC} {CLEAR} {DELAY 200}。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

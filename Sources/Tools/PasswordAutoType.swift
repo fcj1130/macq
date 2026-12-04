@@ -16,8 +16,12 @@ struct AutoTypeTarget {
 ///
 /// - 窗口标题：辅助功能（AX）取 kAXFocusedWindow 的 kAXTitle，不需要额外权限
 /// - 浏览器 URL：AppleScript 问一次，首次会弹「自动化」授权；失败就只用标题匹配
+@MainActor
 enum AutoTypeTargetReader {
     private static let log = Logger(subsystem: "com.mymy.macq", category: "autotype-target")
+    /// 同一浏览器的 URL 缓存几秒。热键按得快时不必每次都跑 AppleScript
+    private static var urlCache: [String: (url: URL?, at: Date)] = [:]
+    private static let cacheTTL: TimeInterval = 3
 
     /// AppleScript 能取到「当前标签页 URL」的浏览器（Firefox 不支持，只走向标题匹配）
     static let browsers: [String: String] = [
@@ -61,8 +65,11 @@ enum AutoTypeTargetReader {
     /// 当前标签页 URL（非浏览器 / 未授权 / 脚本失败 → nil）
     static func browserURL(bundleID: String) -> URL? {
         guard let appName = browsers[bundleID] else { return nil }
+        if let hit = urlCache[bundleID], Date().timeIntervalSince(hit.at) < cacheTTL {
+            return hit.url
+        }
         let script = """
-        with timeout of 2 seconds
+        with timeout of 1 seconds
             tell application "\(appName)"
                 if (count of windows) = 0 then return ""
                 return URL of active tab of front window
@@ -73,10 +80,15 @@ enum AutoTypeTargetReader {
         guard let result = NSAppleScript(source: script)?.executeAndReturnError(&error) else {
             // 用户拒绝自动化授权时 AppleScript 会一直失败：只记 debug，不打扰
             if let error { log.debug("读取浏览器 URL 失败：\(error.description, privacy: .public)") }
+            urlCache[bundleID] = (nil, Date())
             return nil
         }
         let text = result.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !text.isEmpty, let url = URL(string: text) else { return nil }
+        guard !text.isEmpty, let url = URL(string: text) else {
+            urlCache[bundleID] = (nil, Date())
+            return nil
+        }
+        urlCache[bundleID] = (url, Date())
         return url
     }
 }
@@ -188,14 +200,6 @@ enum AutoTypeEvent: Equatable {
 enum AutoTypeSequence {
     static let standard = "{DELAY 100}{CLEAR}{USERNAME}{DELAY 100}{TAB}{DELAY 100}{PASSWORD}{ENTER}"
 
-    /// 设置页里的可复制示例
-    static let presets: [(name: String, sequence: String)] = [
-        ("浏览器登录（默认）", standard),
-        ("不带延迟", "{USERNAME}{TAB}{PASSWORD}{ENTER}"),
-        ("只要密码", "{PASSWORD}"),
-        ("账号密码分两行", "{USERNAME}{ENTER}{PASSWORD}{ENTER}"),
-    ]
-
     static func events(_ raw: String, entry: PasswordEntry, groupName: String) -> [AutoTypeEvent] {
         var result: [AutoTypeEvent] = []
         var buffer = ""
@@ -251,6 +255,80 @@ enum AutoTypeSequence {
         return result
     }
 
+    /// 序列来源：决定实际用哪一条
+    enum Source: String {
+        case entry       // 记录自己写的
+        case group       // 所在分组设置的
+        case global      // 全局默认
+
+        var label: String {
+            switch self {
+            case .entry: return AppLanguage.localized("记录")
+            case .group: return AppLanguage.localized("分组")
+            case .global: return AppLanguage.localized("默认")
+            }
+        }
+    }
+
+    /// 用到的序列解析结果
+    struct Resolution {
+        var sequence: String
+        var source: Source
+        /// 命中的序列库条目名字（内置默认序列也算）
+        var profileName: String?
+    }
+
+    /// 优先级：条目选的序列 > 分组选的序列 > 内置默认序列。
+    /// 内置序列被删掉或库是空的时，回落到 fallback（工具设置里的文本）。
+    static func resolve(entry: PasswordEntry,
+                        group: PasswordGroup?,
+                        sequences: [AutoTypeProfile],
+                        fallback: String) -> Resolution {
+        func profile(_ id: UUID?) -> AutoTypeProfile? {
+            guard let id else { return nil }
+            return sequences.first { $0.id == id }
+        }
+        if let own = profile(entry.sequenceID) {
+            return Resolution(sequence: own.sequence, source: .entry, profileName: own.name)
+        }
+        if let inherited = profile(group?.sequenceID) {
+            return Resolution(sequence: inherited.sequence, source: .group, profileName: inherited.name)
+        }
+        if let builtin = sequences.first(where: { $0.isBuiltin }) {
+            return Resolution(sequence: builtin.sequence, source: .global, profileName: builtin.name)
+        }
+        return Resolution(sequence: fallback, source: .global, profileName: nil)
+    }
+
+    /// 把事件列表翻译成人类可读的步骤，用来在界面上预览「这条序列到底会做什么」。
+    /// 排查自动输入问题时先看这个：用户名是空、占位符拼错、TAB 次数不对都能直接看出来。
+    static func describe(_ events: [AutoTypeEvent]) -> [String] {
+        events.map { event in
+            switch event {
+            case .text(let text):
+                return text.isEmpty ? AppLanguage.localized("（空值）") : text
+            case .clearField:
+                return AppLanguage.localized("清空输入框")
+            case .delay(let ms):
+                return String(format: AppLanguage.localized("等待 %@ ms"), "\(ms)")
+            case .key(let code):
+                return keyName(code)
+            }
+        }
+    }
+
+    private static func keyName(_ code: CGKeyCode) -> String {
+        switch Int(code) {
+        case kVK_Tab: return "TAB"
+        case kVK_Return: return "ENTER"
+        case kVK_Space: return "SPACE"
+        case kVK_Delete: return "BACKSPACE"
+        case kVK_Escape: return "ESC"
+        case kVK_ANSI_A: return "⌘A"
+        default: return "键码 \(code)"
+        }
+    }
+
     private static func resolve(_ raw: String, entry: PasswordEntry, groupName: String) -> AutoTypeEvent? {
         let name = raw.trimmingCharacters(in: .whitespaces).uppercased()
 
@@ -282,18 +360,50 @@ enum AutoTypeSequence {
 @MainActor
 enum AutoTypeRunner {
     private static let log = Logger(subsystem: "com.mymy.macq", category: "autotype")
-    /// 相邻两次按键之间的间隔（毫秒）
-    static let stepDelay = 14
+    /// 相邻两次按键之间的间隔（毫秒）。
+    /// 14ms 对原生控件够用，但 Vue / Element-UI 这类受控表单在连打 {TAB} 时会丢跳转，
+    /// 提到 30ms：肉眼仍是瞬间完成，跳转稳定性明显更好。
+    static let stepDelay = 30
+    /// 相邻两个字符之间的间隔（毫秒）。短一点无妨，只要不一次性塞多个字符。
+    static let characterDelay = 15
+
+    /// 当前这一次输入的序号。自增一次 = 让还在排队的后续事件全部作废。
+    private static var runSerial = 0
 
     static func run(events: [AutoTypeEvent], targetPID: pid_t) {
         guard SystemPermissions.trusted else {
             log.error("缺少辅助功能权限，自动输入无法进行")
             return
         }
-        post(events, index: 0)
+        resetModifiers()
+        runSerial += 1
+        let serial = runSerial
+        post(expandText(events), index: 0, serial: serial)
     }
 
-    private static func post(_ events: [AutoTypeEvent], index: Int) {
+    /// 中止正在进行的自动输入（锁定、关浮层时调用）。
+    /// 事件是排队在主队列里的，不主动作废会继续往目标窗口里敲。
+    static func cancel() {
+        runSerial += 1
+        log.info("自动输入已取消")
+    }
+
+    /// 让上层能记一条失败原因（目前只进系统日志）
+    static func logFailure(_ message: String) {
+        log.error("\(message, privacy: .public)")
+    }
+
+    /// 把一段文本拆成「一个字符一个事件」。
+    /// 只在真正发送时拆，界面预览仍然看到完整的用户名/密码，不会被拆成一堆单字。
+    private static func expandText(_ events: [AutoTypeEvent]) -> [AutoTypeEvent] {
+        events.flatMap { event -> [AutoTypeEvent] in
+            guard case .text(let text) = event else { return [event] }
+            return text.map { .text(String($0)) }
+        }
+    }
+
+    private static func post(_ events: [AutoTypeEvent], index: Int, serial: Int) {
+        guard serial == runSerial else { return }
         guard index < events.count else {
             log.info("自动输入完成，共 \(events.count) 个事件")
             return
@@ -308,30 +418,40 @@ enum AutoTypeRunner {
             sendSelectAll()
             sendKey(CGKeyCode(kVK_Delete))
         case .text(let text):
-            sendText(text)
+            sendCharacter(text)
+            // 字符间隔比按键短：肉眼都是瞬间，但不要占着主线程睡
+            wait = characterDelay
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(wait)) {
-            MainActor.assumeIsolated { post(events, index: index + 1) }
+            MainActor.assumeIsolated { post(events, index: index + 1, serial: serial) }
         }
     }
 
-    private static func sendText(_ text: String) {
-        guard !text.isEmpty else { return }
+    /// 发送单个字符，走 CGEvent 的 unicode 通道。
+    ///
+    /// 为什么不用剪贴板 + ⌘V：那条路必须按 ⌘，而 ⌘ 会残留在系统修饰键状态里，
+    /// 紧接着的 {TAB} 就被浏览器当成 ⌘+TAB（快捷键），光标卡在原来的输入框里不出来。
+    /// 实测过：粘贴方案 IP 能进去、TAB 一个都不跳。逐字符注入完全不碰修饰键。
+    ///
+    /// 一次只发一个字符（而不是整段塞进一个事件）：Vue / Naive-UI 这类受控输入框
+    /// 在一次性塞多个字符时只认最后一个，表现为「IP 输入不完整」。
+    ///
+    /// 这里不再自己 sleep 等间隔：以前每字符 Thread.sleep(15ms) 是同步阻塞主线程的，
+    /// 20 位密码就卡住界面 300ms。间隔改由 post 的 asyncAfter 控制。
+    private static func sendCharacter(_ char: String) {
+        guard !char.isEmpty else { return }
         let source = CGEventSource(stateID: .privateState)
         source?.localEventsSuppressionInterval = 0
-        // 分段：单个事件里塞太多 UTF-16 单元会被部分输入框截断
-        let units = Array(text.utf16)
-        var offset = 0
-        while offset < units.count {
-            var chunk = Array(units[offset..<min(offset + 12, units.count)])
-            offset += chunk.count
-            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { continue }
-            down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
-            down.post(tap: .cghidEventTap)
-            up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
-            up.post(tap: .cghidEventTap)
-        }
+        // 用 Character 拆过的字符串，代理对（emoji）是完整的，不会拆成两个乱码
+        var units = Array(char.utf16)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return }
+        down.flags = []
+        up.flags = []
+        down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+        down.post(tap: .cghidEventTap)
+        up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+        up.post(tap: .cghidEventTap)
     }
 
     private static func sendKey(_ code: CGKeyCode) {
@@ -339,19 +459,54 @@ enum AutoTypeRunner {
         source?.localEventsSuppressionInterval = 0
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else { return }
+        // 显式清空修饰键：任何残留的 ⌘/⌥/⇧ 都会把 {TAB} 变成快捷键
+        down.flags = []
+        up.flags = []
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }
 
-    /// ⌘A：清空输入框前先全选
-    private static func sendSelectAll() {
+    /// 发送修饰键状态变化（flagsChanged）。
+    ///
+    /// 这是修「{TAB} 不跳出输入框」的关键：只在 keyDown/keyUp 上设 .flags，
+    /// 系统层面的 ⌘ 状态并不会被置位或复位，于是发完 ⌘V 之后系统一直认为 ⌘ 还按着，
+    /// 后面的 {TAB} 被浏览器当成 ⌘+TAB（快捷键）而不是焦点切换，光标就卡在原地。
+    private static func sendFlagsChanged(_ keyCode: CGKeyCode, flags: CGEventFlags) {
         let source = CGEventSource(stateID: .privateState)
         source?.localEventsSuppressionInterval = 0
-        guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: false) else { return }
-        down.flags = .maskCommand
-        up.flags = .maskCommand
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) else { return }
+        event.type = .flagsChanged
+        event.flags = flags
+        event.post(tap: .cghidEventTap)
+    }
+
+    /// 按下 ⌘ 的同时敲一个键，然后松开 ⌘——三步都要发，缺一步修饰键就残留在系统里
+    private static func sendCommandKey(_ code: CGKeyCode) {
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0
+        sendFlagsChanged(CGKeyCode(kVK_Command), flags: .maskCommand)
+        Thread.sleep(forTimeInterval: 0.012)
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+           let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+        Thread.sleep(forTimeInterval: 0.012)
+        sendFlagsChanged(CGKeyCode(kVK_Command), flags: [])
+    }
+
+    /// 开跑前清掉可能残留的修饰键状态（上次注入被中断会留下按住的 ⌘/⌥/⇧）
+    static func resetModifiers() {
+        for code in [kVK_Command, kVK_Shift, kVK_Option, kVK_Control] {
+            sendFlagsChanged(CGKeyCode(code), flags: [])
+        }
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+
+    /// ⌘A：清空输入框前先全选
+    private static func sendSelectAll() {
+        sendCommandKey(CGKeyCode(kVK_ANSI_A))
     }
 }

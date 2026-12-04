@@ -75,6 +75,8 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     private(set) var picker: PasswordPickerWindow?
     private var idleTimer: Timer?
     private var lastActivity = Date()
+    /// 全局输入监听：打字、点击、滚动都算「在用」，否则会被当成闲置锁定
+    private var activityMonitor: Any?
     private var terminateObserver: NSObjectProtocol?
 
     /// 热键触发时记下的目标 app 与候选（选择框收起后还要用）
@@ -130,7 +132,7 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
             doubleTap.stop()
             idleTimer?.invalidate()
             idleTimer = nil
-            if store.isUnlocked { store.lock() }
+            if store.isUnlocked { lockVault() }
         }
         logger.info("同步开关 已启用=\(self.enabled, privacy: .public)")
     }
@@ -215,7 +217,7 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
             let ok = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
                                                       localizedReason: context.localizedReason)
             guard ok else { return false }
-            try store.unlockWithCachedKey()
+            try store.unlockWithCachedKey(context: context)
             noteActivity()
             logger.info("Touch ID 解锁成功")
             return true
@@ -228,28 +230,59 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     /// 主密码解锁成功后缓存密钥，供下次指纹解锁
     func rememberKeyForBiometrics(_ key: SymmetricKey) {
         guard biometricEnabled else { return }
-        _ = VaultKeychain.store(key.withUnsafeBytes { Data($0) })
+        if !VaultKeychain.store(key.withUnsafeBytes { Data($0) }) {
+            logger.error("指纹密钥写入钥匙串失败，Touch ID 解锁将不可用")
+        }
     }
 
     // MARK: - 锁定
 
     func noteActivity() {
-        lastActivity = Date()
+        // 鼠标移动事件很密集，1 秒内重复刷新没有意义
+        let now = Date()
+        guard now.timeIntervalSince(lastActivity) > 1 else { return }
+        lastActivity = now
+    }
+
+    /// 监听本 app 内的一切输入。只盯着几个 API 调用是不够的：
+    /// 用户可能在打字、拖滚动条、点列表，这些都不经过 noteActivity，会被误判成闲置。
+    private func startActivityMonitor() {
+        guard activityMonitor == nil else { return }
+        let mask: NSEvent.EventTypeMask = [
+            .keyDown, .keyUp, .flagsChanged,
+            .leftMouseDown, .rightMouseDown, .otherMouseDown,
+            .leftMouseUp, .rightMouseUp, .otherMouseUp,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .mouseMoved, .scrollWheel, .gesture, .magnify, .rotate,
+        ]
+        activityMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.noteActivity()
+            return event
+        }
+    }
+
+    private func stopActivityMonitor() {
+        if let activityMonitor {
+            NSEvent.removeMonitor(activityMonitor)
+            self.activityMonitor = nil
+        }
     }
 
     private func startIdleTimer() {
         idleTimer?.invalidate()
         guard enabled, autoLockMinutes > 0 else {
             idleTimer = nil
+            stopActivityMonitor()
             return
         }
+        startActivityMonitor()
         idleTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.store.isUnlocked else { return }
                 let idle = Date().timeIntervalSince(self.lastActivity)
                 guard idle >= Double(self.autoLockMinutes) * 60 else { return }
                 self.logger.info("闲置 \(Int(idle), privacy: .public)s，自动锁定")
-                self.store.lock()
+                self.lockVault()
             }
         }
     }
@@ -288,8 +321,14 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
 
     /// 把某条记录打进当前前台 app
     func type(_ entry: PasswordEntry) {
-        let sequence = entry.autoType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? defaultSequence : entry.autoType
+        // 优先级：条目自定义 > 分组 > 全局默认
+        let resolved = AutoTypeSequence.resolve(
+            entry: entry,
+            group: store.group(entry.groupID),
+            sequences: store.sequences,
+            fallback: defaultSequence
+        )
+        let sequence = resolved.sequence
         let groupName = store.path(of: entry.groupID)
         let events = AutoTypeSequence.events(sequence, entry: entry, groupName: groupName)
         let target = pendingTarget ?? AutoTypeTargetReader.current()
@@ -303,7 +342,7 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
             logger.info("没有可输入的窗口，已复制到剪贴板")
             return
         }
-        logger.info("自动输入到 pid \(pid, privacy: .public)，序列=\(sequence, privacy: .public)")
+        logger.info("自动输入到 pid \(pid, privacy: .public)，来源=\(resolved.source.rawValue, privacy: .public)，序列=\(sequence, privacy: .public)")
         Self.waitThenType(events: events, targetPID: pid, attempts: 20)
     }
 
@@ -311,7 +350,12 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     private static func waitThenType(events: [AutoTypeEvent], targetPID: pid_t, attempts: Int) {
         let own = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if front != targetPID, attempts > 0 {
+        if front != targetPID {
+            // 等了一秒还没回来就别硬打了：这时候敲下去会打到当前前台的任意窗口
+            guard attempts > 0 else {
+                AutoTypeRunner.logFailure("目标 app 没有回到前台，已放弃自动输入")
+                return
+            }
             if let app = NSRunningApplication(processIdentifier: targetPID), front == own {
                 app.activate()
             }
@@ -321,6 +365,12 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
             return
         }
         AutoTypeRunner.run(events: events, targetPID: targetPID)
+    }
+
+    /// 锁定 vault。自动输入是排队在主队列里逐条发的，不清掉会继续往目标窗口敲。
+    func lockVault() {
+        AutoTypeRunner.cancel()
+        store.lock()
     }
 
     /// 从选择框里选了一条
@@ -350,15 +400,20 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     func createVault(master: String) throws {
         let key = try store.createVault(master: master)
         rememberKeyForBiometrics(key)
-        noteActivity()
+        resetActivity()
         startIdleTimer()
+    }
+
+    /// 强制重置活动时间，绕过节流。解锁、切回前台这类「肯定算活动」的时刻用它。
+    private func resetActivity() {
+        lastActivity = Date()
     }
 
     /// 主密码解锁（主界面与浮层共用）
     func unlock(master: String) throws {
         let key = try store.unlock(master: master)
         rememberKeyForBiometrics(key)
-        noteActivity()
+        resetActivity()
         startIdleTimer()
     }
 

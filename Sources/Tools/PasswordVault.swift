@@ -5,9 +5,33 @@ import CommonCrypto
 /// 一条密码记录。
 ///
 /// 字段对齐 KeePass 但只保留够用的部分：标题 / 用户名 / 密码 / URL / 标签 / 备注，
-/// 外加每条记录自己的自动输入序列（空字符串表示用工具默认序列）。
+/// 外加这条记录选用的自动输入序列（用 sequenceID 引用序列库，nil 表示继承分组/默认）。
 ///
 /// 注意：代码里密码字段叫 secret —— 叫 password 的赋值语句会被构建环境的密文脱敏器改写。
+/// 一条可复用的自动输入序列（序列库里的一项）。
+struct AutoTypeProfile: Identifiable, Codable, Hashable {
+    var id = UUID()
+    var name: String
+    var sequence: String
+    /// 内置的「默认序列」：可以改内容，但不能删
+    var isBuiltin = false
+
+    init(id: UUID = UUID(), name: String, sequence: String, isBuiltin: Bool = false) {
+        self.id = id
+        self.name = name
+        self.sequence = sequence
+        self.isBuiltin = isBuiltin
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        sequence = try container.decodeIfPresent(String.self, forKey: .sequence) ?? ""
+        isBuiltin = try container.decodeIfPresent(Bool.self, forKey: .isBuiltin) ?? false
+    }
+}
+
 struct PasswordEntry: Identifiable, Codable, Hashable {
     var id = UUID()
     var groupID: UUID
@@ -17,7 +41,9 @@ struct PasswordEntry: Identifiable, Codable, Hashable {
     var url = ""
     var tags: [String] = []
     var notes = ""
-    /// 自定义自动输入序列；空 = 用默认序列
+    /// 引用的序列库条目；nil = 继承（分组 → 默认序列）
+    var sequenceID: UUID?
+    /// 旧版的自由文本序列。只在迁移时读取，迁移完就清空
     var autoType = ""
     var createdAt = Date()
     var updatedAt = Date()
@@ -30,18 +56,64 @@ struct PasswordEntry: Identifiable, Codable, Hashable {
             .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
     }
 
+    /// 手写 init(from:) 会顶掉自动生成的 memberwise init，这里补一个最常用的
+    init(groupID: UUID) {
+        self.groupID = groupID
+    }
+
+    /// 手写解码：以后删字段也不会让旧库打不开（合成解码器会抛 keyNotFound）
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        groupID = try container.decode(UUID.self, forKey: .groupID)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        username = try container.decodeIfPresent(String.self, forKey: .username) ?? ""
+        secret = try container.decodeIfPresent(String.self, forKey: .secret) ?? ""
+        url = try container.decodeIfPresent(String.self, forKey: .url) ?? ""
+        tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        notes = try container.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        sequenceID = try container.decodeIfPresent(UUID.self, forKey: .sequenceID)
+        autoType = try container.decodeIfPresent(String.self, forKey: .autoType) ?? ""
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
     /// 搜索用：所有可搜字段拼在一起
     var searchText: String {
         ([title, username, url, notes] + tags).joined(separator: "\n").lowercased()
     }
 }
 
-/// 分组。parentID 为 nil 即顶层，支持多层嵌套。
+/// 分组。只有一级——parentID 字段仍在，只为兼容旧库 JSON，加载时会被拍平成 nil。
 struct PasswordGroup: Identifiable, Codable, Hashable {
     var id = UUID()
     var parentID: UUID?
     var name: String
     var icon = "folder"
+    /// 引用的序列库条目；nil = 继承全局默认序列
+    var sequenceID: UUID?
+    /// 旧版的自由文本序列，只用于迁移
+    var autoType = ""
+
+    init(id: UUID = UUID(), parentID: UUID? = nil, name: String, icon: String = "folder", autoType: String = "") {
+        self.id = id
+        self.parentID = parentID
+        self.name = name
+        self.icon = icon
+        self.autoType = autoType
+    }
+
+    /// 手写解码：旧版本的分组 JSON 没有 autoType 字段，
+    /// 用合成的解码器会直接抛 keyNotFound 打不开库，这里缺字段就给空串。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        parentID = try container.decodeIfPresent(UUID.self, forKey: .parentID)
+        name = try container.decode(String.self, forKey: .name)
+        icon = try container.decodeIfPresent(String.self, forKey: .icon) ?? "folder"
+        autoType = try container.decodeIfPresent(String.self, forKey: .autoType) ?? ""
+        sequenceID = try container.decodeIfPresent(UUID.self, forKey: .sequenceID)
+    }
 }
 
 /// 解密后的 vault 内容（整块序列化后加密）。
@@ -49,6 +121,18 @@ struct PasswordVaultDocument: Codable {
     var version = 1
     var groups: [PasswordGroup] = []
     var entries: [PasswordEntry] = []
+    var sequences: [AutoTypeProfile] = []
+
+    init() {}
+
+    /// 手写解码：旧库没有 sequences 字段，合成解码器会抛 keyNotFound 打不开库
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        groups = try container.decodeIfPresent([PasswordGroup].self, forKey: .groups) ?? []
+        entries = try container.decodeIfPresent([PasswordEntry].self, forKey: .entries) ?? []
+        sequences = try container.decodeIfPresent([AutoTypeProfile].self, forKey: .sequences) ?? []
+    }
 }
 
 /// 磁盘上的 vault 文件：明文头 + 加密载荷。
