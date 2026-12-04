@@ -34,6 +34,8 @@ struct MagicPasswordView: View {
     @State private var renameText = ""
     @State private var confirmDeleteEntry = false
     @State private var confirmDeleteGroup = false
+    /// 草稿是否有未保存改动（缓存成状态，避免依赖实时读取 store 的时机）
+    @State private var unsaved = false
     /// 有未保存修改时想做的动作，等弹框选完再执行
     @State private var pendingExit: (() -> Void)?
     @State private var showUnsavedAlert = false
@@ -109,6 +111,7 @@ struct MagicPasswordView: View {
         }
         .onChange(of: selection) { _, _ in loadDraft() }
         // 注意：draft 的改动**不**自动写库，必须点「保存」才落库（见 saveDraft）
+        .onChange(of: draft) { _, _ in refreshUnsaved() }
         .onChange(of: tagsText) { _, new in
             guard var current = draft else { return }
             let tags = new.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
@@ -132,9 +135,14 @@ struct MagicPasswordView: View {
     // MARK: - 显式保存
 
     /// 草稿与库里那份不一致才算有改动
-    private var hasUnsavedChanges: Bool {
-        guard let draft, let stored = tool.store.entry(draft.id) else { return false }
-        return stored != draft
+    private var hasUnsavedChanges: Bool { unsaved }
+
+    private func refreshUnsaved() {
+        guard let draft, let stored = tool.store.entry(draft.id) else {
+            unsaved = false
+            return
+        }
+        unsaved = stored != draft
     }
 
     private func saveDraft() {
@@ -143,6 +151,7 @@ struct MagicPasswordView: View {
         tool.store.saveNow()
         // 回读库里的值：update 会补 updatedAt、规范化标签，不回读的话按钮会一直亮着
         self.draft = tool.store.entry(draft.id)
+        refreshUnsaved()
     }
 
     /// 离开当前编辑（切记录 / 切分组 / 切页 / 锁库）前先拦一道
@@ -170,6 +179,7 @@ struct MagicPasswordView: View {
         draft = entry
         tagsText = entry.tags.joined(separator: ", ")
         reveal = false
+        refreshUnsaved()
     }
 
     // MARK: - 顶栏
@@ -512,12 +522,6 @@ struct MagicPasswordView: View {
                         Text(entry.title.isEmpty ? tr("未命名") : entry.title)
                             .font(.system(size: 14, weight: .semibold))
                         Spacer()
-                        if hasUnsavedChanges {
-                            Button(tr("保存")) { saveDraft() }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .keyboardShortcut("s", modifiers: .command)
-                        }
                         Button {
                             tool.choose(entry)
                         } label: {
@@ -525,6 +529,27 @@ struct MagicPasswordView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                    }
+
+                    if hasUnsavedChanges {
+                        HStack(spacing: 8) {
+                            Image(systemName: "circle.fill")
+                                .font(.system(size: 6))
+                                .foregroundStyle(.orange)
+                            Text(tr("有未保存的修改"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Button(tr("还原")) { loadDraft() }
+                                .controlSize(.small)
+                            Button(tr("保存")) { saveDraft() }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .keyboardShortcut("s", modifiers: .command)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(6)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.12)))
                     }
 
                     field(tr("标题")) {
