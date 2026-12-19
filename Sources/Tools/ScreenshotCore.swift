@@ -22,6 +22,7 @@ enum ScreenshotCore {
         from list: [[String: Any]],
         mainHeight: CGFloat,
         skipIDs: Set<UInt32> = [],
+        skipPID: pid_t? = nil,
         minSide: CGFloat = 40
     ) -> [Win] {
         var out: [Win] = []
@@ -30,6 +31,10 @@ enum ScreenshotCore {
             guard layer == 0 else { continue }
             let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
             guard alpha > 0.05 else { continue }
+            if let skipPID {
+                let pid = pid_t((w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+                if pid == skipPID { continue }
+            }
             let id = UInt32((w[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0)
             guard id != 0, !skipIDs.contains(id) else { continue }
             guard let bounds = w[kCGWindowBounds as String] as? [String: Any] else { continue }
@@ -196,6 +201,11 @@ enum ScreenshotCore {
     static func recognizeText(in image: NSImage) -> [String] {
         var rect = CGRect(origin: .zero, size: image.size)
         guard let cg = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return [] }
+        return recognizeText(in: cg)
+    }
+
+    /// 基于 CGImage 的离线 OCR，可在后台线程调用。
+    static func recognizeText(in cg: CGImage) -> [String] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
@@ -215,6 +225,55 @@ enum ScreenshotCore {
         }.filter { !$0.isEmpty }
     }
 
+    struct FrozenScreen: @unchecked Sendable {
+        let frame: CGRect
+        let image: CGImage
+    }
+
+    /// 从冻结的多屏底图里精确裁出选区（单屏零重采样，跨屏自动按最高缩放比无缝合成，绝不截入遮罩）。
+    static func cropFrozen(selection sel: CGRect, screens: [FrozenScreen]) -> NSImage? {
+        guard sel.width >= 1, sel.height >= 1 else { return nil }
+        let hits = screens.filter { $0.frame.intersects(sel) }
+        guard !hits.isEmpty else { return nil }
+        if hits.count == 1, let s = hits.first {
+            let inter = sel.intersection(s.frame)
+            guard !inter.isNull, inter.width >= 1, inter.height >= 1 else { return nil }
+            let sx = CGFloat(s.image.width) / max(s.frame.width, 1)
+            let sy = CGFloat(s.image.height) / max(s.frame.height, 1)
+            let localMinX = inter.minX - s.frame.minX
+            let localMaxY = inter.maxY - s.frame.minY
+            let cropX = (localMinX * sx).rounded()
+            let cropY = ((s.frame.height - localMaxY) * sy).rounded()
+            let cropW = max(1, (inter.width * sx).rounded())
+            let cropH = max(1, (inter.height * sy).rounded())
+            let imgBounds = CGRect(x: 0, y: 0, width: s.image.width, height: s.image.height)
+            let clamped = CGRect(x: cropX, y: cropY, width: cropW, height: cropH).intersection(imgBounds)
+            guard !clamped.isNull, clamped.width >= 1, clamped.height >= 1,
+                  let cropped = s.image.cropping(to: clamped) else { return nil }
+            return NSImage(cgImage: cropped, size: inter.size)
+        }
+        let scale = hits.map { CGFloat($0.image.width) / max($0.frame.width, 1) }.max() ?? 2
+        let pw = max(1, Int((sel.width * scale).rounded()))
+        let ph = max(1, Int((sel.height * scale).rounded()))
+        let space = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        for s in hits {
+            let dst = CGRect(
+                x: (s.frame.minX - sel.minX) * scale,
+                y: (s.frame.minY - sel.minY) * scale,
+                width: s.frame.width * scale,
+                height: s.frame.height * scale
+            )
+            ctx.draw(s.image, in: dst)
+        }
+        guard let out = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: out, size: sel.size)
+    }
+
     struct Stitch {
         let image: NSImage
         let overlap: Int
@@ -225,107 +284,158 @@ enum ScreenshotCore {
         var overflow: Bool = false
     }
 
-    /// 竖向拼接两帧：在 `next` 顶部找与 `base` 底部最像的重叠带，只追加新出来的部分。
-    /// 两帧几乎一样（滚到底）时 `identical = true`，返回原图。
-    /// `expectedAdded`：这一步预计新增像素（步长 × 屏幕缩放）。匹配窗口围绕它开，
-    /// 避免重复列表在远处配错行；配不上也不硬拼，当本帧没滚，交给到底累计。
+    struct CGStitch: @unchecked Sendable {
+        let image: CGImage
+        let overlap: Int
+        let identical: Bool
+        var stable: Bool = false
+        var overflow: Bool = false
+    }
+
+    /// 竖向拼接两帧（NSImage 包装，兼容探针与主线程调用）。
     static func stitchVertical(base: NSImage, next: NSImage, expectedAdded: Int = 160) -> Stitch {
         var r1 = CGRect(origin: .zero, size: base.size)
         var r2 = CGRect(origin: .zero, size: next.size)
         guard let a = base.cgImage(forProposedRect: &r1, context: nil, hints: nil),
-              let b = next.cgImage(forProposedRect: &r2, context: nil, hints: nil),
-              a.width == b.width, a.height > 0, b.height > 0
+              let b = next.cgImage(forProposedRect: &r2, context: nil, hints: nil)
         else { return Stitch(image: base, overlap: 0, identical: false) }
+        let res = stitchVerticalCG(base: a, next: b, expectedAdded: expectedAdded)
+        let scale = a.width > 0 ? base.size.width / CGFloat(a.width) : 1
+        let img = res.image === a
+            ? base
+            : NSImage(cgImage: res.image, size: NSSize(width: CGFloat(res.image.width) * scale, height: CGFloat(res.image.height) * scale))
+        return Stitch(image: img, overlap: res.overlap, identical: res.identical, stable: res.stable, overflow: res.overflow)
+    }
+
+    /// 竖向拼接两帧（纯 CGImage 实现，线程安全，可放后台线程执行）。
+    /// 支持自动避让页面底部的固定底栏（sticky footer / 输入框），并放宽搜索窗适配高滚幅应用。
+    static func stitchVerticalCG(base a: CGImage, next b: CGImage, expectedAdded: Int = 160) -> CGStitch {
+        guard a.width == b.width, a.height > 0, b.height > 0 else {
+            return CGStitch(image: a, overlap: 0, identical: false)
+        }
         let Ha = a.height, Hb = b.height, W = a.width
-        // 只栅上一视口。用底部窄条在下一帧里定位，整页 MAD 在重复列表上会配错行。
         let bandH = min(Ha, Hb)
         let bandRect = CGRect(x: 0, y: Ha - bandH, width: W, height: bandH)
         guard let band = a.cropping(to: bandRect) ?? a.cropping(to: CGRect(x: 0, y: 0, width: W, height: bandH)),
               let pa = ShotPix(band), let pb = ShotPix(b)
-        else { return Stitch(image: base, overlap: 0, identical: false) }
+        else { return CGStitch(image: a, overlap: 0, identical: false) }
         // 全帧几乎没变：滚不动（到底）。stepX=4 对闪烁光标这类小动画不敏感。
         if Ha >= Hb, pa.meanAbs(y: 0, other: pb, y: 0, rows: Hb, width: W, stepX: 4) < 2 {
-            return Stitch(image: base, overlap: Hb, identical: true, stable: true)
+            return CGStitch(image: a, overlap: Hb, identical: true, stable: true)
         }
         // 底部模板要够厚，否则在重复行间随便哪都能配上。
         let tH = min(64, max(16, bandH / 6))
-        let tplY = bandH - tH
-        let center = (Hb - expectedAdded) - tH
-        let yLo = max(0, center - 240)
-        let yHi = min(bandH - tH, center + 240)
-        guard yHi >= yLo, yLo >= 0 else {
-            return Stitch(image: base, overlap: Hb, identical: true, stable: false)
-        }
-        var bestY = yLo
-        var best = Double.greatestFiniteMagnitude
-        var ty = yLo
-        while ty <= yHi {
-            let mad = pa.meanAbs(y: tplY, other: pb, y: ty, rows: tH, width: W, stepX: 2)
-            if mad < best {
-                best = mad
-                bestY = ty
+        // 精确测量底部静止带（固定底栏 / 聊天输入框 / 状态栏）的像素高度，向上退避至真正滚动的内容区。
+        var footerH = 0
+        let maxFooterH = max(0, bandH / 2 - tH)
+        if maxFooterH >= 8 {
+            var staticRows = 0
+            while staticRows < maxFooterH {
+                let rowY = bandH - 1 - staticRows
+                if pa.meanAbs(y: rowY, other: pb, y: rowY, rows: 1, width: W, stepX: 2) < 3 {
+                    staticRows += 1
+                } else {
+                    break
+                }
             }
-            ty += 2
-        }
-        let lo = max(yLo, bestY - 3)
-        let hi = min(yHi, bestY + 3)
-        ty = lo
-        while ty <= hi {
-            let mad = pa.meanAbs(y: tplY, other: pb, y: ty, rows: tH, width: W, stepX: 1)
-            if mad < best {
-                best = mad
-                bestY = ty
+            if staticRows >= 8 {
+                footerH = staticRows
             }
-            ty += 1
         }
-        let bestO = bestY + tH
-        let added = Hb - bestO
+        let tplY = bandH - footerH - tH
+        let maxSearchY = tplY - 7
+        guard maxSearchY >= 0 else {
+            return CGStitch(image: a, overlap: Hb, identical: true, stable: false)
+        }
+        let center = tplY - expectedAdded
+        let radius = max(300, expectedAdded * 2)
+        let yLo = max(0, center - radius)
+        let yHi = min(maxSearchY, center + radius)
+
+        func searchRange(lo: Int, hi: Int, coarseStep: Int) -> (y: Int, mad: Double) {
+            guard hi >= lo else { return (lo, Double.greatestFiniteMagnitude) }
+            var bestY = lo
+            var best = Double.greatestFiniteMagnitude
+            var ty = lo
+            while ty <= hi {
+                let mad = pa.meanAbs(y: tplY, other: pb, y: ty, rows: tH, width: W, stepX: 2)
+                if mad < best { best = mad; bestY = ty }
+                ty += coarseStep
+            }
+            let rLo = max(lo, bestY - coarseStep - 1)
+            let rHi = min(hi, bestY + coarseStep + 1)
+            ty = rLo
+            while ty <= rHi {
+                let mad = pa.meanAbs(y: tplY, other: pb, y: ty, rows: tH, width: W, stepX: 1)
+                if mad < best { best = mad; bestY = ty }
+                ty += 1
+            }
+            return (bestY, best)
+        }
+
+        var (bestY, best) = searchRange(lo: yLo, hi: yHi, coarseStep: 2)
+        // 若预期窗口内没找到满意匹配，做一次全范围兜底搜索（应对单步滚幅异常大的 App）。
+        if best >= 20, (yLo > 0 || yHi < maxSearchY) {
+            let fallback = searchRange(lo: 0, hi: maxSearchY, coarseStep: 4)
+            if fallback.mad < best {
+                bestY = fallback.y
+                best = fallback.mad
+            }
+        }
+        let added = tplY - bestY
+        let bestO = Hb - added
         // 质量门槛：配不上不硬拼，当本帧没滚。
         guard best < 20, added > 6 else {
-            return Stitch(image: base, overlap: Hb, identical: true, stable: false)
+            return CGStitch(image: a, overlap: Hb, identical: true, stable: false)
         }
-        // 交叉验证：上一帧中部再校一条，重复周期刚好落进窗口时靠它排除。
-        // 映射规则：上一帧 y 的内容出现在下一帧 y - added；模板滚出帧顶就跳过。
+        // 交叉验证：模板上方再校一条，重复周期刚好落进窗口时靠它排除。
         let t2 = min(48, tplY)
         let y2 = tplY - t2
         let y2next = y2 - added
         if t2 >= 16, y2next >= 0 {
             let v = pa.meanAbs(y: y2, other: pb, y: y2next, rows: t2, width: W, stepX: 2)
             if v > 26 {
-                return Stitch(image: base, overlap: Hb, identical: true, stable: false)
+                return CGStitch(image: a, overlap: Hb, identical: true, stable: false)
             }
         }
         let newH = Ha + added
         if newH > 16384 {
-            return Stitch(image: base, overlap: bestO, identical: true, stable: false, overflow: true)
+            return CGStitch(image: a, overlap: bestO, identical: false, stable: false, overflow: true)
         }
         let space = CGColorSpaceCreateDeviceRGB()
         let info = CGImageAlphaInfo.premultipliedLast.rawValue
         guard let ctx = CGContext(
             data: nil, width: W, height: newH, bitsPerComponent: 8, bytesPerRow: 0,
             space: space, bitmapInfo: info
-        ) else { return Stitch(image: base, overlap: bestO, identical: false) }
-        ctx.draw(a, in: CGRect(x: 0, y: added, width: W, height: Ha))
-        if let strip = b.cropping(to: CGRect(x: 0, y: bestO, width: W, height: added)) {
-            ctx.draw(strip, in: CGRect(x: 0, y: 0, width: W, height: added))
+        ) else { return CGStitch(image: a, overlap: bestO, identical: false) }
+        let keepA = Ha - footerH
+        let takeB = added + footerH
+        if footerH > 0, let topPart = a.cropping(to: CGRect(x: 0, y: 0, width: W, height: keepA)) {
+            ctx.draw(topPart, in: CGRect(x: 0, y: takeB, width: W, height: keepA))
+        } else {
+            ctx.draw(a, in: CGRect(x: 0, y: added, width: W, height: Ha))
+        }
+        if let strip = b.cropping(to: CGRect(x: 0, y: Hb - takeB, width: W, height: takeB)) {
+            ctx.draw(strip, in: CGRect(x: 0, y: 0, width: W, height: takeB))
         }
         guard let out = ctx.makeImage() else {
-            return Stitch(image: base, overlap: bestO, identical: false)
+            return CGStitch(image: a, overlap: bestO, identical: false)
         }
-        let scale = base.size.width / CGFloat(a.width)
-        let img = NSImage(cgImage: out, size: NSSize(width: CGFloat(W) * scale, height: CGFloat(newH) * scale))
-        return Stitch(image: img, overlap: bestO, identical: false)
+        return CGStitch(image: out, overlap: bestO, identical: false)
     }
 
     /// 暂停后再开始时，当前整帧是否还能接在长图底部：把长图最后 Hb 行和这一帧整帧比。
-    /// 接不上（停止期间手动滚过、点开了新内容）必须重定基线，否则之后每帧都找不到重叠。
     static func framesConnected(stitched: NSImage, next: NSImage) -> Bool {
         var r1 = CGRect(origin: .zero, size: stitched.size)
         var r2 = CGRect(origin: .zero, size: next.size)
         guard let a = stitched.cgImage(forProposedRect: &r1, context: nil, hints: nil),
-              let b = next.cgImage(forProposedRect: &r2, context: nil, hints: nil),
-              a.width == b.width, b.height > 0, a.height >= b.height
+              let b = next.cgImage(forProposedRect: &r2, context: nil, hints: nil)
         else { return false }
+        return framesConnectedCG(stitched: a, next: b)
+    }
+
+    static func framesConnectedCG(stitched a: CGImage, next b: CGImage) -> Bool {
+        guard a.width == b.width, b.height > 0, a.height >= b.height else { return false }
         let Hb = b.height
         guard let band = a.cropping(to: CGRect(x: 0, y: a.height - Hb, width: a.width, height: Hb)),
               let pa = ShotPix(band), let pb = ShotPix(b)
@@ -344,9 +454,12 @@ enum ScreenshotCore {
         streak >= need
     }
 
-    /// 固定小步，避免大选区一次滚几百像素对不齐。
+    /// 固定小步，避免大选区一次滚几百像素对不齐；极矮选区按比例收窄，避免一步跨过整屏。
     static func scrollStep(selectionHeight: CGFloat) -> Int32 {
-        Int32(min(120, max(64, selectionHeight * 0.15)))
+        if selectionHeight < 180 {
+            return Int32(max(24, (selectionHeight * 0.35).rounded()))
+        }
+        return Int32(min(120, max(64, selectionHeight * 0.15)))
     }
 
     static func cursorInSelection(_ p: CGPoint, _ sel: CGRect) -> Bool {
@@ -360,7 +473,13 @@ enum ScreenshotCore {
         var r1 = CGRect(origin: .zero, size: a.size)
         var r2 = CGRect(origin: .zero, size: b.size)
         guard let ca = a.cgImage(forProposedRect: &r1, context: nil, hints: nil),
-              let cb = b.cgImage(forProposedRect: &r2, context: nil, hints: nil),
+              let cb = b.cgImage(forProposedRect: &r2, context: nil, hints: nil)
+        else { return false }
+        return framesQuietCG(a: ca, b: cb)
+    }
+
+    static func framesQuietCG(a: CGImage?, b: CGImage?) -> Bool {
+        guard let ca = a, let cb = b,
               ca.width == cb.width, ca.height == cb.height,
               let pa = ShotPix(ca), let pb = ShotPix(cb)
         else { return false }
@@ -374,15 +493,30 @@ enum ScreenshotCore {
         return CGSize(width: Swift.max(48, (image.width * s).rounded()), height: Swift.max(48, (image.height * s).rounded()))
     }
 
+    /// 用 CGContext 生成预览缩略图（线程安全，不依赖已废弃的 NSImage.lockFocus）。
+    static func scrollPreviewThumbCG(_ cg: CGImage, pointSize: NSSize) -> CGImage? {
+        let size = scrollPreviewSize(image: pointSize)
+        let pw = max(1, Int(size.width.rounded()))
+        let ph = max(1, Int(size.height.rounded()))
+        let space = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .low
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+        return ctx.makeImage()
+    }
+
     /// 预览只喂缩略图，避免每帧把整张长图丢给 NSImageView。
     static func scrollPreviewThumb(_ img: NSImage) -> NSImage {
         let size = scrollPreviewSize(image: img.size)
-        let out = NSImage(size: size)
-        out.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .low
-        img.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1)
-        out.unlockFocus()
-        return out
+        var r = CGRect(origin: .zero, size: img.size)
+        if let cg = img.cgImage(forProposedRect: &r, context: nil, hints: nil),
+           let thumbCG = scrollPreviewThumbCG(cg, pointSize: img.size) {
+            return NSImage(cgImage: thumbCG, size: size)
+        }
+        return img
     }
 
     /// 点下面最前的普通窗口所属进程。跳过本进程（遮罩/工具条）。
@@ -428,6 +562,14 @@ enum ScreenshotCore {
             $0.intersection(selection).width * $0.intersection(selection).height
                 < $1.intersection(selection).width * $1.intersection(selection).height
         }) ?? clamp(CGPoint(x: screen.minX + gap, y: screen.minY + gap))
+    }
+
+    /// 保持用户手动拖动后的工具条左上角不变，仅按新尺寸在屏内微调。
+    static func pinnedToolbarFrame(current: CGRect, newSize: CGSize, screen: CGRect, gap: CGFloat = 8) -> CGRect {
+        var origin = CGPoint(x: current.minX, y: current.maxY - newSize.height)
+        origin.x = min(max(origin.x, screen.minX + gap), max(screen.minX + gap, screen.maxX - newSize.width - gap))
+        origin.y = min(max(origin.y, screen.minY + gap), max(screen.minY + gap, screen.maxY - newSize.height - gap))
+        return CGRect(origin: origin, size: newSize)
     }
 
     /// 工具条默认贴在选区下方；下方不够就放到上方，并夹在当前屏内。
@@ -512,17 +654,27 @@ extension ScreenshotCore {
             ?? NSScreen.main?.frame.height ?? 0
     }
 
-    static func liveWindows(skipIDs: Set<UInt32> = []) -> [Win] {
+    static func liveWindows(skipIDs: Set<UInt32> = [], skipPID: pid_t? = nil) -> [Win] {
         let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let raw = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return [] }
-        return windows(from: raw, mainHeight: mainHeight, skipIDs: skipIDs)
+        return windows(from: raw, mainHeight: mainHeight, skipIDs: skipIDs, skipPID: skipPID)
+    }
+
+    /// 冻结截取单块屏幕的原生分辨率 CGImage。
+    static func captureScreen(_ frame: CGRect) -> CGImage? {
+        let cg = cgRect(fromCocoa: frame, mainHeight: mainHeight)
+        return _shotGrab(cg, .optionOnScreenOnly, kCGNullWindowID, kShotBestResolution)
     }
 
     /// 按 Cocoa 矩形截屏。`below` 传遮罩窗口 id，拍到的是它下面的真实桌面。
     static func grab(cocoa: CGRect, below windowID: CGWindowID = kCGNullWindowID) -> NSImage? {
+        guard let img = grabCG(cocoa: cocoa, below: windowID) else { return nil }
+        return NSImage(cgImage: img, size: cocoa.size)
+    }
+
+    static func grabCG(cocoa: CGRect, below windowID: CGWindowID = kCGNullWindowID) -> CGImage? {
         let cg = cgRect(fromCocoa: cocoa, mainHeight: mainHeight)
         let opt: CGWindowListOption = windowID == kCGNullWindowID ? .optionOnScreenOnly : .optionOnScreenBelowWindow
-        guard let img = _shotGrab(cg, opt, windowID, kShotBestResolution) else { return nil }
-        return NSImage(cgImage: img, size: cocoa.size)
+        return _shotGrab(cg, opt, windowID, kShotBestResolution)
     }
 }

@@ -44,5 +44,16 @@ for p in pathlib.Path(sys.argv[1], 'src').rglob('*.swift'):
     p.write_text(t)
 PY
 
-xcrun swiftc -o "$WORK/probe" $(find "$WORK/src" -name '*.swift')
+# 语音工具依赖本地 Swift 包 TranscribeCpp（含 CTranscribe.xcframework）。
+# 工程构建过就有编译产物，探针直接借用；没构建过就跳过（不影响其它工具的探针）。
+PROBE_SWIFT_FLAGS=()
+PRODUCTS="$ROOT/build/Build/Products/Debug"
+if [ -d "$PRODUCTS" ] && [ -e "$PRODUCTS/TranscribeCpp.swiftmodule" ]; then
+  PROBE_SWIFT_FLAGS+=(-I "$PRODUCTS" -F "$PRODUCTS")
+  [ -e "$PRODUCTS/TranscribeCpp.o" ] && PROBE_SWIFT_FLAGS+=("$PRODUCTS/TranscribeCpp.o")
+  PROBE_SWIFT_FLAGS+=(-framework CTranscribe)
+  PROBE_SWIFT_FLAGS+=(-Xlinker -rpath -Xlinker "$PRODUCTS")
+fi
+
+xcrun swiftc ${PROBE_SWIFT_FLAGS[@]+"${PROBE_SWIFT_FLAGS[@]}"} -o $WORK/probe $(find $WORK/src -name '*.swift')
 "$WORK/probe"

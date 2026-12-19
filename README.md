@@ -8,6 +8,7 @@ A compact toolbox app for macOS — small daily utilities in one menu-bar-friend
 
 - **Magic Mouse** — smooth scrolling, speed control, and axis inversion for physical mouse wheels (trackpad untouched).
 - **Magic Clipboard** — clipboard history with search, type filters, and paste-back via a Spotlight-style floating panel.
+- **Magic Search** — local file index (860k files in ~14s, sub-5ms queries). Press ⌥⌘Space, type, ↵ to open, ⌘↵ to reveal in Finder, ⌘⇧C to copy the path.
 - **Magic Right Click** — Finder context menu: copy path, open terminal, and new file (with rename, like the system's new folder).
 - **Screenshot** — region/window capture, annotations (rect, arrow, pen, text, mosaic), offline OCR, and scrolling screenshots.
 - **Developer Toolbox** — JSON formatter, Base64, URL encode, timestamp, UUID, hash, QR code (generate & scan), color picker, random password.

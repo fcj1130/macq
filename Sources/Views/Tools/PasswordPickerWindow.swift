@@ -27,15 +27,22 @@ final class VaultPickerState {
         presentation += 1
     }
 
-    /// 当前可见记录：有高亮候选就只在候选里筛，没有候选就列全部（让用户自己找）
+    /// 当前可见记录：未输入搜索词时优先展示自动匹配候选；输入搜索词时在全库检索（候选优先排前）。
     func visibleEntries(_ tool: MagicPassword) -> [PasswordEntry] {
-        let base = tool.pendingCandidates.isEmpty ? tool.store.entries : tool.pendingCandidates
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = keyword.isEmpty ? base : base.filter { $0.searchText.contains(keyword) }
-        if tool.pendingCandidates.isEmpty {
-            return filtered.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        if keyword.isEmpty {
+            return tool.pendingCandidates.isEmpty ? tool.store.entries(in: nil) : tool.pendingCandidates
         }
-        return filtered
+        let candidateRank = Dictionary(
+            uniqueKeysWithValues: tool.pendingCandidates.enumerated().map { ($0.element.id, $0.offset) }
+        )
+        let matched = tool.store.entries(in: nil).filter { $0.searchText.contains(keyword) }
+        guard !candidateRank.isEmpty else { return matched }
+        return matched.sorted { lhs, rhs in
+            let lr = candidateRank[lhs.id] ?? Int.max
+            let rr = candidateRank[rhs.id] ?? Int.max
+            return lr < rr
+        }
     }
 }
 
@@ -54,8 +61,10 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
     private let tool: MagicPassword
     let state = VaultPickerState()
 
-    private var keyMonitor: Any?
+    private nonisolated(unsafe) var keyMonitor: Any?
+    private var hasPositioned = false
     var onFocusLost: (() -> Void)?
+    var onCancel: (() -> Void)?
 
     init(tool: MagicPassword) {
         self.tool = tool
@@ -84,6 +93,12 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    deinit {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+    }
+
     var isVisible: Bool { window.isVisible }
     var windowNumber: Int { window.windowNumber }
 
@@ -91,10 +106,22 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
         state.reset(phase: phase)
         // 解锁框矮一些，候选列表高一些
         let size = phase == .unlock ? NSSize(width: 440, height: 300) : NSSize(width: 460, height: 440)
-        var frame = window.frame
-        let top = frame.maxY
-        frame.size = size
-        frame.origin.y = top - size.height
+        let screen = (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var frame: NSRect
+        if !hasPositioned {
+            let x = (screen.midX - size.width / 2).rounded()
+            let y = (screen.minY + (screen.height - size.height) * 0.6).rounded()
+            frame = NSRect(origin: NSPoint(x: x, y: y), size: size)
+            hasPositioned = true
+        } else {
+            frame = window.frame
+            let top = frame.maxY
+            frame.size = size
+            frame.origin.y = top - size.height
+            frame.origin.x = min(max(frame.origin.x, screen.minX + 8), max(screen.minX + 8, screen.maxX - size.width - 8))
+            frame.origin.y = min(max(frame.origin.y, screen.minY + 8), max(screen.minY + 8, screen.maxY - size.height - 8))
+        }
         window.setFrame(frame, display: true)
 
         window.makeKeyAndOrderFront(nil)
@@ -103,14 +130,20 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        state.master = ""
         guard window.isVisible else { return }
         window.orderOut(nil)
     }
 
+    func windowWillClose(_ notification: Notification) {
+        state.master = ""
+        onCancel?()
+    }
+
     func windowDidResignKey(_ notification: Notification) {
-        // 延后一拍：菜单跟踪、拖拽会短暂失焦，那时不该收
+        // 延后一拍：菜单跟踪、拖拽、Touch ID 系统认证弹窗都会短暂失焦，那时不该收起浮层
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.window.isKeyWindow else { return }
+            guard let self, !self.window.isKeyWindow, !self.state.busy else { return }
             self.hide()
             self.onFocusLost?()
         }
@@ -121,11 +154,15 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
     /// 返回 true 表示这个按键被吃掉（不再传给搜索框）
     private func handle(_ event: NSEvent) -> Bool {
         guard window.isVisible, window.isKeyWindow else { return false }
+        // 中文输入法正在组词上屏时，放行回车/方向键/Esc 给输入法，避免回车上屏直接触发自动输入
+        if let tv = window.firstResponder as? NSTextView, tv.hasMarkedText() {
+            return false
+        }
         let entries = state.visibleEntries(tool)
 
         switch event.keyCode {
         case UInt16(kVK_Escape):
-            hide()
+            if let onCancel { onCancel() } else { hide() }
             return true
         case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
             if state.phase == .unlock {
@@ -172,14 +209,16 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
     func unlockWithBiometrics() {
         guard !state.busy else { return }
         state.busy = true
-        Task { [tool, state] in
+        Task { [weak self, tool, state] in
             let ok = await tool.unlockWithBiometrics()
             state.busy = false
+            guard let self, self.isVisible else { return }
             if ok {
                 state.error = nil
                 tool.beginMatch()
             } else {
                 state.error = AppLanguage.localized("Touch ID 没通过，用主密码解锁")
+                self.window.makeKeyAndOrderFront(nil)
             }
         }
     }

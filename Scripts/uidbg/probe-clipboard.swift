@@ -98,9 +98,34 @@ expect(store.items.first?.id == old.id, "重复内容置顶为最新")
 expect(store.query(kind: .text).count == 2, "按类型过滤", "文本 2 条")
 expect(store.query(text: "apple").count == 1, "关键字搜索（小写）")
 expect(store.query(text: "APPLE").count == 1, "关键字搜索（大写，大小写不敏感）")
+expect(store.query(text: "apple 苹果").count == 1, "空格多关键词同时匹配")
+expect(store.query(text: "apple 香蕉").isEmpty, "空格多关键词须全部命中")
 expect(store.query(kind: .text, text: "banana").count == 1, "类型 + 关键字组合")
 expect(store.query(text: "不存在的词").isEmpty, "无命中返回空")
 expect(store.query(limit: 2).count == 2, "limit 分页")
+expect(store.count(kind: .text) == 2 && store.count(kind: .image) == 1 && store.count(kind: .video) == 1, "O(1) 分类计数准确")
+expect(ClipboardStore.searchTextLimit == 2000, "搜索索引上限 2000 字", "\(ClipboardStore.searchTextLimit)")
+
+// 搜索性能基准：3000 条 × ~500 字符，连续 20 次多关键词查询应毫秒级完成
+let perfStore = ClipboardStore(root: probeBase.appendingPathComponent("perf-store"))
+let filler = String(repeating: "lorem ipsum dolor sit amet config token ", count: 12)
+for i in 0..<3000 {
+    let body = i == 2500 ? "\(filler) needle_alpha target_beta \(i)" : "\(filler) entry_\(i)"
+    let item = ClipItem(id: UUID(), kind: .text, usedAt: now.addingTimeInterval(Double(i)),
+                        size: body.utf8.count, characters: body.count,
+                        preview: String(body.prefix(120)), searchText: body,
+                        payload: nil, paths: [], pasteboardType: "public.utf8-plain-text",
+                        fingerprint: "perf-\(i)")
+    perfStore.insert(item, maxBytes: bigLimit, retention: .forever)
+}
+let t0 = ProcessInfo.processInfo.systemUptime
+var perfHits = 0
+for _ in 0..<20 {
+    perfHits = perfStore.query(text: "ALPHA beta", limit: 200).count
+}
+let avgMs = (ProcessInfo.processInfo.systemUptime - t0) / 20 * 1000
+expect(perfHits == 1, "3000 条库精准命中多词目标")
+expect(avgMs < 50, "3000 条库平均单次搜索 < 50ms", String(format: "%.2f ms", avgMs))
 
 // 占用上限：超限从最旧开始删，且文件引用不受牵连
 let bigPayloadURL = store.root.appendingPathComponent(big.payload!)
@@ -453,6 +478,8 @@ func doubleTapOption() {
 tool.enabled = true
 doubleTapOption()
 expect(tool.isPickerVisible, "开启时双击 ⌥ 会唤起窗口", tool.isPickerVisible ? "窗口已打开" : "没弹出")
+doubleTapOption()
+expect(!tool.isPickerVisible, "窗口已打开时再双击 ⌥ 直接收起（toggle）", tool.isPickerVisible ? "仍打开" : "已收起")
 tool.hidePicker()
 settle(0.3)
 

@@ -1,9 +1,13 @@
 import AppKit
 import CoreImage
 
-/// 贴在选区边上的浮动工具条，可拖到别处。
+/// 贴在选区边上的浮动工具条，可拖到别处；手动拖动后会记住位置。
 @MainActor
 final class ShotBarPanel: NSPanel {
+    var onUserDrag: (() -> Void)?
+    private var isProgrammaticMove = false
+    private var moveObserver: NSObjectProtocol?
+
     init(picker: ScreenshotPicker) {
         super.init(
             contentRect: NSRect(origin: .zero, size: ScreenshotCore.toolbarSize),
@@ -20,6 +24,30 @@ final class ShotBarPanel: NSPanel {
         isMovableByWindowBackground = true
         animationBehavior = .none
         contentView = ShotToolbar(picker: picker)
+        // queue 必须传 nil（同步回调）：传 .main 会异步排队到 setFrameProgrammatically
+        // 把 isProgrammaticMove 复位之后才执行，导致每次代码排版都误判为用户手动拖动。
+        moveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: self,
+            queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isProgrammaticMove else { return }
+                self.onUserDrag?()
+            }
+        }
+    }
+
+    deinit {
+        if let moveObserver {
+            NotificationCenter.default.removeObserver(moveObserver)
+        }
+    }
+
+    func setFrameProgrammatically(_ frame: NSRect) {
+        isProgrammaticMove = true
+        setFrame(frame, display: true)
+        isProgrammaticMove = false
     }
 
     override var canBecomeKey: Bool { false }
@@ -28,7 +56,10 @@ final class ShotBarPanel: NSPanel {
 /// 选区 OCR 结果。空结果橙字提示，有结果可点选、一键复制。不关掉截图遮罩。
 @MainActor
 final class ShotOCRPanel: NSPanel {
+    var onClose: (() -> Void)?
     private let payload: String
+    private weak var copyButton: NSButton?
+    private weak var textView: NSTextView?
 
     init(lines: [String]) {
         payload = lines.joined(separator: "\n")
@@ -60,7 +91,7 @@ final class ShotOCRPanel: NSPanel {
         title.textColor = .white
         title.drawsBackground = false
         title.isBezeled = false
-        title.frame = NSRect(x: 12, y: size.height - 32, width: 90, height: 20)
+        title.frame = NSRect(x: 12, y: size.height - 32, width: 96, height: 20)
         root.addSubview(title)
 
         let close = NSButton(title: "×", target: self, action: #selector(closePanel))
@@ -82,8 +113,9 @@ final class ShotOCRPanel: NSPanel {
         } else {
             let copy = NSButton(title: AppLanguage.localized("复制全部"), target: self, action: #selector(copyAll))
             copy.bezelStyle = .rounded
-            copy.frame = NSRect(x: size.width - 120, y: size.height - 36, width: 80, height: 26)
+            copy.frame = NSRect(x: size.width - 126, y: size.height - 36, width: 88, height: 26)
             root.addSubview(copy)
+            copyButton = copy
             let tv = NSTextView(frame: NSRect(x: 10, y: 8, width: size.width - 20, height: size.height - 48))
             tv.string = payload
             tv.isEditable = false
@@ -99,19 +131,49 @@ final class ShotOCRPanel: NSPanel {
             scroll.documentView = tv
             tv.frame.size.width = scroll.contentSize.width
             root.addSubview(scroll)
+            textView = tv
         }
         contentView = root
     }
 
     override var canBecomeKey: Bool { true }
 
+    func handleShortcut(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 53 && flags.intersection([.command, .control, .option]).isEmpty {
+            closePanel()
+            return true
+        }
+        if flags.contains(.command) {
+            switch event.keyCode {
+            case 8:
+                if let tv = textView, tv.selectedRange().length > 0 {
+                    tv.copy(nil)
+                } else {
+                    copyAll()
+                }
+                return true
+            case 0:
+                textView?.selectAll(nil)
+                return true
+            default: break
+            }
+        }
+        return false
+    }
+
     @objc private func copyAll() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(payload, forType: .string)
+        copyButton?.title = AppLanguage.localized("已复制 ✓")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.copyButton?.title = AppLanguage.localized("复制全部")
+        }
     }
 
     @objc private func closePanel() {
         orderOut(nil)
+        onClose?()
     }
 }
 
@@ -176,6 +238,7 @@ final class ShotToolbar: NSView {
     private let configRow = NSView(frame: .zero)
     private var scrollBtn: NSButton!
     private var runBtn: NSButton!
+    private var ocrBtn: NSButton!
 
     init(picker: ScreenshotPicker) {
         self.picker = picker
@@ -233,19 +296,18 @@ final class ShotToolbar: NSView {
         runBtn = NSButton(title: AppLanguage.localized("开始"), target: self, action: #selector(toggleScroll))
         runBtn.bezelStyle = .rounded
         runBtn.toolTip = AppLanguage.localized("空格也可开始/停止")
-        // 「开始/停止」只出现在滚动模式，此时 undo/OCR 都隐藏；宽度收窄到 32，
-        // 否则 64 宽会压到 x+36 处的 OCR 按钮。
-        runBtn.frame = NSRect(x: x, y: 8, width: 32, height: 28)
+        // 滚动模式下 undoBtn 与 OCR 按钮都隐藏，腾出 88px 空间，给足 64px 防止中英文截断。
+        runBtn.frame = NSRect(x: x, y: 8, width: 64, height: 28)
         runBtn.isHidden = true
         addSubview(runBtn)
         x += 36
-        let ocr = NSButton(title: "OCR", target: self, action: #selector(ocrShot))
-        ocr.bezelStyle = .rounded
-        ocr.toolTip = AppLanguage.localized("识别选区文字（离线）")
-        ocr.frame = NSRect(x: x, y: 8, width: 52, height: 28)
-        addSubview(ocr)
-        toolRow.append(ocr)
-        editViews.append(ocr)
+        ocrBtn = NSButton(title: "OCR", target: self, action: #selector(ocrShot))
+        ocrBtn.bezelStyle = .rounded
+        ocrBtn.toolTip = AppLanguage.localized("识别选区文字（离线）")
+        ocrBtn.frame = NSRect(x: x, y: 8, width: 52, height: 28)
+        addSubview(ocrBtn)
+        toolRow.append(ocrBtn)
+        editViews.append(ocrBtn)
         x += 60
         let copy = NSButton(title: AppLanguage.localized("复制"), target: self, action: #selector(copyShot))
         copy.bezelStyle = .rounded
@@ -270,6 +332,11 @@ final class ShotToolbar: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setOCRBusy(_ busy: Bool) {
+        ocrBtn?.isEnabled = !busy
+        ocrBtn?.title = busy ? "…" : "OCR"
+    }
 
     private func makeButton(_ symbol: String, _ tip: String) -> NSButton {
         let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
@@ -367,21 +434,40 @@ final class ShotToolbar: NSView {
                 b.isBordered = false
                 b.tag = i
                 b.frame = NSRect(x: x, y: 4, width: 36, height: 24)
-                b.contentTintColor = ink.fontSize == size ? NSColor.controlAccentColor : .white
+                let on = ink.fontSize == size
+                b.contentTintColor = on ? NSColor.controlAccentColor : .white
+                b.wantsLayer = true
+                b.layer?.cornerRadius = 5
+                b.layer?.backgroundColor = on
+                    ? NSColor.controlAccentColor.withAlphaComponent(0.26).cgColor
+                    : NSColor.clear.cgColor
                 b.toolTip = AppLanguage.localized("字号")
                 configRow.addSubview(b)
                 x += 38
             }
         } else {
             for (i, w) in ScreenshotCore.MarkInk.strokes.enumerated() {
-                let side = w + 6
-                let b = NSButton(frame: NSRect(x: x, y: 16 - side / 2, width: side, height: side))
+                let hitSide: CGFloat = 24
+                let dotSide = w + 6
+                let b = NSButton(frame: NSRect(x: x, y: (32 - hitSide) / 2, width: hitSide, height: hitSide))
                 b.title = ""
                 b.isBordered = false
                 b.wantsLayer = true
-                b.layer?.backgroundColor = NSColor.white.cgColor
-                b.layer?.cornerRadius = side / 2
-                b.alphaValue = ink.stroke == w ? 1 : 0.35
+                let on = ink.stroke == w
+                b.layer?.cornerRadius = 6
+                b.layer?.backgroundColor = on
+                    ? NSColor.white.withAlphaComponent(0.16).cgColor
+                    : NSColor.clear.cgColor
+                let dot = CALayer()
+                dot.frame = CGRect(
+                    x: (hitSide - dotSide) / 2,
+                    y: (hitSide - dotSide) / 2,
+                    width: dotSide,
+                    height: dotSide
+                )
+                dot.cornerRadius = dotSide / 2
+                dot.backgroundColor = NSColor.white.withAlphaComponent(on ? 1 : 0.45).cgColor
+                b.layer?.addSublayer(dot)
                 b.toolTip = w == 2 ? AppLanguage.localized("细") : (w == 4 ? AppLanguage.localized("中") : AppLanguage.localized("粗"))
                 b.tag = i
                 b.target = self
@@ -404,10 +490,15 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
         case text(CGRect, String, ScreenshotCore.MarkInk)
     }
 
+    private static let textPadX: CGFloat = 6
+    private static let textPadY: CGFloat = 4
+
     var tool: Tool = .rect { didSet { onToolChange?() } }
     var ink = ScreenshotCore.MarkInk.default
     var onToolChange: (() -> Void)?
     var onDone: (() -> Void)?
+    var onSave: (() -> Void)?
+    var onRightClick: (() -> Void)?
     private let image: NSImage
     // 标注坐标统一使用 sourceCG 的像素坐标；显示和导出各自只做一次映射。
     private var marks: [Mark] = []
@@ -419,7 +510,7 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
     private let ci = CIContext(options: [.useSoftwareRenderer: false])
     private var renderingScale: CGFloat = 1
 
-    init(image: NSImage, scaleX: CGFloat = 1, scaleY: CGFloat = 1) {
+    init(image: NSImage) {
         self.image = image
         self.sourceCG = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
         super.init(frame: .zero)
@@ -495,20 +586,22 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
         head.stroke()
     }
 
-    private func bakeMosaic(_ r: CGRect) -> NSImage {
-        let size = NSSize(width: max(r.width, 1), height: max(r.height, 1))
-        guard r.width >= 2, r.height >= 2, let cg = sourceCG else { return NSImage(size: size) }
-        // r 已经是 CGImage 像素坐标（左下原点），与 CIImage 同一坐标系，不能再翻一次 Y，
-        // 否则取到的是上下镜像的另一块：拖框偏上时马赛克就跑到别处/只剩一条。
-        let crop = r.integral
-        let input = CIImage(cgImage: cg).cropped(to: crop)
+    private func bakeMosaic(_ r: CGRect) -> NSImage? {
+        guard let cg = sourceCG else { return nil }
+        // r 是 CGImage 像素坐标（左下原点），与 CIImage 同一坐标系；先钳制到图像边界。
+        let imgBounds = CGRect(x: 0, y: 0, width: cg.width, height: cg.height)
+        let crop = r.integral.intersection(imgBounds)
+        guard !crop.isNull, crop.width >= 2, crop.height >= 2 else { return nil }
+        // 先 clampedToExtent 再像素化后裁剪，防止边缘采样透明像素产生黑边。
+        let input = CIImage(cgImage: cg).clampedToExtent()
         let filter = CIFilter(name: "CIPixellate")
+        let block = max(8.0, (8.0 / max(viewScaleX, 0.25)).rounded())
         filter?.setValue(input, forKey: kCIInputImageKey)
-        filter?.setValue(8.0, forKey: kCIInputScaleKey)
+        filter?.setValue(block, forKey: kCIInputScaleKey)
         filter?.setValue(CIVector(x: crop.midX, y: crop.midY), forKey: kCIInputCenterKey)
         guard let out = filter?.outputImage?.cropped(to: crop),
-              let outCG = ci.createCGImage(out, from: crop) else { return NSImage(size: size) }
-        return NSImage(cgImage: outCG, size: size)
+              let outCG = ci.createCGImage(out, from: crop) else { return nil }
+        return NSImage(cgImage: outCG, size: NSSize(width: crop.width, height: crop.height))
     }
 
     // 原始截图像素是唯一坐标系；不使用 NSImage.size（point）参与标注计算。
@@ -529,37 +622,68 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
     private func toImage(_ p: CGPoint) -> CGPoint {
         CGPoint(x: p.x / max(viewScaleX, 0.01), y: p.y / max(viewScaleY, 0.01))
     }
+    private func clampToBounds(_ p: NSPoint) -> NSPoint {
+        NSPoint(
+            x: min(max(p.x, bounds.minX), bounds.maxX),
+            y: min(max(p.y, bounds.minY), bounds.maxY)
+        )
+    }
 
-    /// 文字编辑中：键盘事件（⌘C 复制文字、Esc 退出输入）归文本框，
-    /// 不能让外层截图快捷键截走——否则复制截图/退出整个截图。
+    /// 文字编辑中：键盘事件交给文本框（由 handleTextShortcut 统一处理 Esc / ⌘Return / 剪贴板快捷键）。
     var isEditingText: Bool { textView != nil }
 
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount >= 2 {
-            draft = nil
-            dragStart = nil
-            copyImage()
-            return
+    func handleTextShortcut(_ event: NSEvent) -> Bool {
+        guard let tv = textView else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 53 {
+            cancelText()
+            return true
         }
+        if (event.keyCode == 36 || event.keyCode == 76), flags.contains(.command) {
+            commitText()
+            return true
+        }
+        if flags.contains(.command) {
+            switch event.keyCode {
+            case 0: tv.selectAll(nil); return true
+            case 8: tv.copy(nil); return true
+            case 9: tv.paste(nil); return true
+            case 7: tv.cut(nil); return true
+            case 6:
+                if flags.contains(.shift) { tv.undoManager?.redo() }
+                else { tv.undoManager?.undo() }
+                return true
+            default: break
+            }
+        }
+        return false
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onRightClick?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
         if textView != nil {
             commitText()
             if tool == .text { return }
         }
-        let p = toImage(convert(event.locationInWindow, from: nil))
+        let local = clampToBounds(convert(event.locationInWindow, from: nil))
+        let p = toImage(local)
         dragStart = p
         switch tool {
         case .rect: draft = .rect(CGRect(origin: p, size: .zero), ink)
         case .mosaic: draft = .mosaic(CGRect(origin: p, size: .zero), nil)
         case .arrow: draft = .arrow(p, p, ink)
         case .pen: draft = .pen([p], ink)
-        case .text: beginText(at: convert(event.locationInWindow, from: nil)); dragStart = nil
+        case .text: beginText(at: local); dragStart = nil
         }
         needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let start = dragStart else { return }
-        let p = toImage(convert(event.locationInWindow, from: nil))
+        let p = toImage(clampToBounds(convert(event.locationInWindow, from: nil)))
         switch tool {
         case .rect: draft = .rect(ScreenshotCore.rect(from: start, to: p), ink)
         case .mosaic: draft = .mosaic(ScreenshotCore.rect(from: start, to: p), nil)
@@ -572,22 +696,51 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if case .mosaic(let r, _) = draft {
-            if r.width >= 4, r.height >= 4 { marks.append(.mosaic(r, bakeMosaic(r))) }
-        } else if let draft {
-            marks.append(draft)
+        if let draft {
+            switch draft {
+            case .mosaic(let r, _):
+                if r.width >= 4, r.height >= 4, let baked = bakeMosaic(r) {
+                    marks.append(.mosaic(r, baked))
+                }
+            case .rect(let r, _):
+                let vr = toView(r)
+                if vr.width >= 3 || vr.height >= 3 { marks.append(draft) }
+            case .arrow(let a, let b, _):
+                let va = toView(a), vb = toView(b)
+                if hypot(vb.x - va.x, vb.y - va.y) >= 4 { marks.append(draft) }
+            case .pen(let pts, _):
+                if pts.count >= 2 { marks.append(draft) }
+            case .text:
+                marks.append(draft)
+            }
         }
         self.draft = nil
         dragStart = nil
         needsDisplay = true
     }
 
+    private func textInsets(for size: CGSize) -> (dx: CGFloat, dy: CGFloat) {
+        (
+            min(Self.textPadX, max(0, (size.width - 2) / 2)),
+            min(Self.textPadY, max(0, (size.height - 2) / 2))
+        )
+    }
+
+    private func fontLineHeight(_ font: NSFont) -> CGFloat {
+        let lm = NSLayoutManager()
+        return ceil(lm.defaultLineHeight(for: font))
+    }
+
     private func beginText(at p: NSPoint) {
         commitText()
-        let h = max(28, ink.fontSize + 12)
-        var frame = NSRect(x: p.x, y: p.y - h + 6, width: 240, height: h)
+        let font = NSFont.systemFont(ofSize: ink.fontSize, weight: .medium)
+        let minLine = fontLineHeight(font)
+        let w = min(240, max(min(60, bounds.width), bounds.width - 8))
+        let h = min(max(28, minLine + Self.textPadY * 2 + 4), max(1, bounds.height))
+        var frame = NSRect(x: p.x, y: p.y - h + 6, width: w, height: h)
         if frame.maxX > bounds.maxX { frame.origin.x = max(0, bounds.maxX - frame.width) }
         if frame.minX < 0 { frame.origin.x = 0 }
+        if frame.maxY > bounds.maxY { frame.origin.y = max(0, bounds.maxY - frame.height) }
         if frame.minY < 0 { frame.origin.y = 0 }
         let host = NSView(frame: frame)
         host.wantsLayer = true
@@ -595,17 +748,20 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
         host.layer?.borderColor = ink.color.nsColor.cgColor
         host.layer?.cornerRadius = 3
         host.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor
-        let tv = NSTextView(frame: host.bounds.insetBy(dx: 6, dy: 4))
+        let pad = textInsets(for: host.bounds.size)
+        let tv = NSTextView(frame: host.bounds.insetBy(dx: pad.dx, dy: pad.dy))
         tv.drawsBackground = false
-        tv.font = .systemFont(ofSize: ink.fontSize, weight: .medium)
+        tv.font = font
         tv.textColor = ink.color.nsColor
         tv.insertionPointColor = ink.color.nsColor
         tv.isRichText = false
         tv.usesFontPanel = false
         tv.isHorizontallyResizable = false
         tv.isVerticallyResizable = true
+        tv.textContainerInset = .zero
+        tv.textContainer?.lineFragmentPadding = 0
         tv.textContainer?.widthTracksTextView = true
-        tv.textContainer?.containerSize = NSSize(width: frame.width - 12, height: 1e7)
+        tv.textContainer?.containerSize = NSSize(width: max(2, frame.width - pad.dx * 2), height: 1e7)
         tv.autoresizingMask = [.width, .height]
         tv.delegate = self
         host.addSubview(tv)
@@ -619,29 +775,52 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
         guard let tv = textView, let host = textHost, let lm = tv.layoutManager, let tc = tv.textContainer else { return }
         lm.ensureLayout(for: tc)
         let used = lm.usedRect(for: tc)
+        let font = tv.font ?? NSFont.systemFont(ofSize: ink.fontSize, weight: .medium)
+        let minLine = fontLineHeight(font)
         let w = host.frame.width
-        let h = min(max(ink.fontSize + 12, used.height + 12), bounds.height)
+        let h = min(max(minLine + Self.textPadY * 2 + 4, ceil(used.height) + Self.textPadY * 2 + 4), max(1, bounds.height))
         let top = host.frame.maxY
         host.setFrameSize(NSSize(width: w, height: h))
         host.setFrameOrigin(NSPoint(x: host.frame.minX, y: max(0, top - h)))
-        tv.frame = host.bounds.insetBy(dx: 6, dy: 4)
+        let pad = textInsets(for: host.bounds.size)
+        tv.frame = host.bounds.insetBy(dx: pad.dx, dy: pad.dy)
     }
 
     @objc func commitText() {
         guard let host = textHost, let tv = textView else { return }
         let s = tv.string.trimmingCharacters(in: .whitespacesAndNewlines)
         if !s.isEmpty {
+            // 记录文字实际绘制区域（去掉外框 padding），并按实际排版高度保底，确保零跳位且不裁切。
+            let pad = textInsets(for: host.frame.size)
+            let textFrame = host.frame.insetBy(dx: pad.dx, dy: pad.dy)
+            var usedH: CGFloat = 0
+            if let lm = tv.layoutManager, let tc = tv.textContainer {
+                lm.ensureLayout(for: tc)
+                usedH = ceil(lm.usedRect(for: tc).height) + 2
+            }
+            let drawH = max(max(1, textFrame.height), usedH)
+            let drawOriginY = max(0, textFrame.maxY - drawH)
             let r = CGRect(
-                x: host.frame.minX / max(viewScaleX, 0.01),
-                y: host.frame.minY / max(viewScaleY, 0.01),
-                width: host.frame.width / max(viewScaleX, 0.01),
-                height: host.frame.height / max(viewScaleY, 0.01)
+                x: textFrame.minX / max(viewScaleX, 0.01),
+                y: drawOriginY / max(viewScaleY, 0.01),
+                width: max(1, textFrame.width) / max(viewScaleX, 0.01),
+                height: drawH / max(viewScaleY, 0.01)
             )
             marks.append(.text(r, s, ink))
         }
         host.removeFromSuperview()
         textHost = nil
         textView = nil
+        window?.makeFirstResponder(self)
+        needsDisplay = true
+    }
+
+    func cancelText() {
+        guard let host = textHost else { return }
+        host.removeFromSuperview()
+        textHost = nil
+        textView = nil
+        window?.makeFirstResponder(self)
         needsDisplay = true
     }
 
@@ -668,8 +847,7 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
 
     @objc func copyImage() {
         commitText()
-        guard let tiff = render().tiffRepresentation,
-              let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return }
+        guard let png = ScreenshotCore.pngData(render()) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setData(png, forType: .png)
         onDone?()
@@ -677,23 +855,7 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
 
     @objc func saveImage() {
         commitText()
-        let wasVisible = AppShell.shared.mainWindow?.isVisible == true
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = AppLanguage.localized("截图.png")
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
-        // accessory 应用在截图结束时不是前台 app，面板会显示但拿不到 key，
-        // 文件名输入框吃不到键盘；先激活自己（用户点取消就是完成了这次激活）。
-        NSApp.activate(ignoringOtherApps: true)
-        panel.begin { [weak self] ret in
-            var dismissed = false
-            if ret == .OK, let url = panel.url, let self, let png = ScreenshotCore.pngData(self.render()) {
-                try? png.write(to: url)
-                dismissed = true
-                self.onDone?()
-            }
-            AppShell.shared.afterSystemPanel(mainWasVisible: wasVisible, overlayStillUp: !dismissed)
-        }
+        onSave?()
     }
 
     /// 只给探针用：模拟一次拖框（视图坐标）
@@ -715,6 +877,12 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
         return nil
     }
 
+    /// 只给探针用：当前标注数量
+    func probeMarksCount() -> Int { marks.count }
+
+    /// 只给探针用：导出合成后的最终图像
+    func probeRender() -> NSImage { snapshot() }
+
     private func render() -> NSImage {
         let size = image.size
         var rect = CGRect(origin: .zero, size: size)
@@ -731,28 +899,33 @@ final class ShotCanvas: NSView, NSTextViewDelegate {
         let sx = size.width > 0 ? CGFloat(width) / size.width : 1
         let sy = size.height > 0 ? CGFloat(height) / size.height : 1
         context.interpolationQuality = .none
-        // 底图和标注都在同一个 CGContext 中合成，避免 NSBitmapImageRep 的 point
-        // 尺寸元数据再次参与布局，导致右侧/上方被裁掉。
         context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
         let nsContext = NSGraphicsContext(cgContext: context, flipped: false)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = nsContext
         context.saveGState()
-        // marks 已经是原始 CGImage 像素坐标，不能再 scaleBy；否则矩形会
-        // 被二次放大并从右侧/上方裁掉。倍率只用于线宽、文字和箭头大小。
+        // marks 已经是原始 CGImage 像素坐标；倍率用于线宽、文字和箭头大小，保持与屏幕预览 1:1 一致。
         renderingScale = (sx + sy) / 2
         for mark in marks {
             switch mark {
             case .rect(let r, let ink):
                 ink.color.nsColor.setStroke()
-                let p = NSBezierPath(rect: r); p.lineWidth = ink.stroke; p.stroke()
+                let p = NSBezierPath(rect: r)
+                p.lineWidth = ink.stroke * renderingScale
+                p.stroke()
             case .arrow(let a, let b, let ink):
-                ink.color.nsColor.setStroke(); drawArrow(from: a, to: b, width: ink.stroke)
+                ink.color.nsColor.setStroke()
+                drawArrow(from: a, to: b, width: ink.stroke * renderingScale)
             case .pen(let pts, let ink):
                 guard pts.count > 1 else { continue }
                 ink.color.nsColor.setStroke()
-                let p = NSBezierPath(); p.move(to: pts[0]); pts.dropFirst().forEach { p.line(to: $0) }
-                p.lineWidth = ink.stroke; p.lineCapStyle = .round; p.lineJoinStyle = .round; p.stroke()
+                let p = NSBezierPath()
+                p.move(to: pts[0])
+                pts.dropFirst().forEach { p.line(to: $0) }
+                p.lineWidth = ink.stroke * renderingScale
+                p.lineCapStyle = .round
+                p.lineJoinStyle = .round
+                p.stroke()
             case .mosaic(let r, let img):
                 img?.draw(in: r, from: .zero, operation: .copy, fraction: 1)
             case .text(let r, let s, let ink):

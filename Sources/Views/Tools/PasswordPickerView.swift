@@ -52,7 +52,7 @@ struct PasswordPickerView: View {
                     Button(L("解锁")) { tool.pickerSubmit() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(state.master.isEmpty || state.busy)
-                    if tool.biometricAvailable && VaultKeychain.hasKey {
+                    if tool.biometricEnabled && tool.biometricAvailable && VaultKeychain.hasKey {
                         Button {
                             tool.pickerUnlockWithBiometrics()
                         } label: {
@@ -171,10 +171,16 @@ struct PasswordPickerView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            Text(tool.store.path(of: entry.groupID))
-                .font(.system(size: 10))
-                .foregroundStyle(selected ? Color.white.opacity(0.7) : Color.secondary.opacity(0.55))
-                .lineLimit(1)
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(tool.store.path(of: entry.groupID))
+                    .font(.system(size: 10))
+                    .foregroundStyle(selected ? Color.white.opacity(0.7) : Color.secondary.opacity(0.55))
+                    .lineLimit(1)
+                Text(relativeUsed(entry.lastUsedAt))
+                    .font(.system(size: 9))
+                    .foregroundStyle(selected ? Color.white.opacity(0.6) : Color.secondary.opacity(0.45))
+                    .lineLimit(1)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -191,6 +197,14 @@ struct PasswordPickerView: View {
                 state.selected = position
             }
         }
+    }
+
+    private func relativeUsed(_ date: Date?) -> String {
+        guard let date else { return L("没用过") }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = .current
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: date, relativeTo: Date())
     }
 
     private func chooseSelected() {

@@ -438,3 +438,22 @@
 "字符串数组" = "String Array";
 "粘贴 F12 复制的请求头…" = "Paste headers copied from DevTools…";
 "自动识别两种复制格式：名、值分行（Chrome 直接复制）或 Name: value 每行一条。\n\nJSON 对象：保持原顺序，同名头合并。\n字符串数组：每项 \"Name: value\"，可直接用作 PHP CURLOPT_HTTPHEADER。\n\ncontent-length、connection 默认不输出（前者按实际请求体重算，后者是逐跳头）；:authority、:method、:path、:scheme 这类伪头也不输出。\n\nChrome 追加的「已解码：」等注释段会被忽略。" = "Both copy formats are detected: name and value on separate lines (Chrome) or one Name: value per line.\n\nJSON Object: keeps the original order, merges duplicate headers.\nString Array: one \"Name: value\" per item, ready for PHP CURLOPT_HTTPHEADER.\n\ncontent-length and connection are omitted by default (the first is recomputed from the actual body, the second is hop-by-hop); pseudo-headers such as :authority, :method, :path and :scheme are dropped too.\n\nTrailing notes such as Chrome's \"Decoded:\" block are ignored.";
+
+/* Screenshot fixes & improvements */
+"全局快捷键 %@ 唤起瞬间冻结屏幕（可截下拉菜单与悬停画面）：单击窗口或拖拽钉框，可平移、手柄缩放。选区内双击复制，右键取消选区或退出；点「滚动截图」切回实时桌面滚动拼接。" = "Press %@ to freeze the screen immediately (captures menus & tooltips): click a window or drag to pin a region, drag to move, use handles to resize. Double-click inside to copy, right-click to reselect/cancel; click Scrolling Screenshot to switch back to live scrolling.";
+"缺少屏幕录制权限，请到系统设置 › 隐私与安全性 › 屏幕录制勾选 MacQ 后重试" = "Screen Recording permission missing — enable MacQ in System Settings › Privacy & Security › Screen Recording and retry";
+"截图失败，请检查「屏幕录制」权限" = "Capture failed — please check Screen Recording permission";
+"滚动截图需要「辅助功能」权限，请在系统设置 › 隐私与安全性 › 辅助功能勾选 MacQ" = "Scrolling Screenshot needs Accessibility permission — enable MacQ in System Settings › Privacy & Security › Accessibility";
+"滚动截图需要「辅助功能」权限以模拟页面滚动。" = "Scrolling Screenshot requires Accessibility permission to simulate scrolling.";
+"保存失败：%@" = "Save failed: %@";
+"生成图片数据失败" = "Failed to encode image data";
+"页面内容已变化，已重新开始拼接" = "Page content changed — restarted stitching";
+"已到图片高度上限（16384px），可先复制或保存" = "Reached max height (16384px) — copy or save this capture first";
+"点击「开始」或空格 · 鼠标移入选区自动滚动，移出暂停 · esc 退出" = "Click Start or press Space · pointer inside scrolls, outside pauses · esc to exit";
+"拖动选区平移 · 手柄调大小 · 双击复制 · 右键重选 · esc 取消" = "Drag to move · handles to resize · double-click to copy · right-click to reselect · esc to cancel";
+"点击窗口或拖拽选区 · 右键 / esc 取消" = "Click a window or drag an area · right-click / esc to cancel";
+
+/* Magic Password fixes */
+"分组下的记录不会删除，会并入默认分组。" = "Entries in this group will not be deleted; they will move to the default group.";
+"当前无目标窗口，已复制密码" = "No target window — password copied";
+"已复制密码 ✓" = "Password copied ✓";

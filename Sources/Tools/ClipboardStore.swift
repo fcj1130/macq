@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 import OSLog
@@ -48,23 +49,29 @@ private struct IndexFile: Codable {
 }
 
 /// 剪贴板历史存储：`<root>/index.json` + `<root>/<uuid>.<ext>` 载荷文件。
-///
-/// ponytail: 索引是整体重写（0.5s 防抖），单条元数据很小，几千条量级完全够用；
-/// 真到几万条再换 SQLite。
 @MainActor
 @Observable
 final class ClipboardStore {
-    /// 正文只索引前 N 个字符，避免索引膨胀（搜索命中范围也就是这个上限）
-    static let searchTextLimit = 500
+    /// 正文索引前 N 个字符（新记录生效；配合内存预折叠缓存保证检索毫秒级响应）
+    static let searchTextLimit = 2000
     static let previewLimit = 120
     /// index.json 的结构版本（写盘用；读盘兼容旧版，见 load()）
-    static let indexVersion = 1
+    nonisolated static let indexVersion = 1
 
     private(set) var items: [ClipItem] = []
+    /// 每次 items 变动自增，供列表视图做 O(1) 查询结果缓存校验
+    private(set) var revision: UInt64 = 0
+    /// 真正占用磁盘的字节数（文件引用不计入），O(1) 缓存
+    private(set) var storedBytes: Int = 0
+    /// 各类型条目计数，O(1) 缓存，避免每次重绘全量遍历 4 遍
+    private var kindCounts: [ClipKind: Int] = [:]
+    /// 内存预折叠 UTF-8 搜索索引（不落盘），配合 memmem 实现 3000+ 条历史毫秒级检索
+    private var foldedCache: [UUID: [UInt8]] = [:]
 
     let root: URL
     private let indexURL: URL
     private let logger = Logger(subsystem: "com.mymy.macq", category: "clipboard")
+    private let ioQueue = DispatchQueue(label: "com.mymy.macq.clipboard.io", qos: .utility)
     private var saveTask: Task<Void, Never>?
 
     init(root: URL = ClipboardStore.defaultRoot()) {
@@ -79,17 +86,23 @@ final class ClipboardStore {
         return base.appendingPathComponent("macq/Clipboard", isDirectory: true)
     }
 
-    /// 真正占用磁盘的字节数（文件引用不计入）
-    var storedBytes: Int {
-        items.reduce(0) { $0 + ($1.payload == nil ? 0 : $1.size) }
-    }
-
     func payloadURL(_ item: ClipItem) -> URL? {
         item.payload.map { root.appendingPathComponent($0) }
     }
 
     func count(kind: ClipKind) -> Int {
-        items.count { $0.kind == kind }
+        kindCounts[kind] ?? 0
+    }
+
+    /// 供 ClipboardMonitor 落盘前先判重，避免重复大文件/大图白写一次磁盘再删掉。
+    func touchIfDuplicate(fingerprint: String, usedAt: Date) -> Bool {
+        guard let index = items.firstIndex(where: { $0.fingerprint == fingerprint }) else { return false }
+        var existing = items.remove(at: index)
+        existing.usedAt = usedAt
+        insertOrdered(existing)
+        bumpRevision()
+        save()
+        return true
     }
 
     // MARK: - 读写
@@ -97,49 +110,77 @@ final class ClipboardStore {
     /// 记录一条内容，重复内容只刷新时间；随后按上限/保留期清理。
     func insert(_ item: ClipItem, maxBytes: Int, retention: ClipRetention) {
         if let index = items.firstIndex(where: { $0.fingerprint == item.fingerprint }) {
-            let existing = items[index]
+            var existing = items.remove(at: index)
             // 内容相同：保留已有载荷，丢掉刚写的那份
             if let payload = item.payload, payload != existing.payload {
                 try? FileManager.default.removeItem(at: root.appendingPathComponent(payload))
             }
-            items[index].usedAt = item.usedAt
+            existing.usedAt = item.usedAt
+            insertOrdered(existing)
         } else {
-            items.append(item)
+            insertOrdered(item)
+            cacheFolded(for: item)
         }
-        sortAndSave()
-        enforce(maxBytes: maxBytes, retention: retention)
+        rebuildStats()
+        if !applyEnforce(maxBytes: maxBytes, retention: retention) {
+            bumpRevision()
+        }
+        save()
     }
 
     /// 复用：刷新时间为最新
     func touch(_ item: ClipItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[index].usedAt = Date()
-        sortAndSave()
+        var updated = items.remove(at: index)
+        updated.usedAt = Date()
+        items.insert(updated, at: 0)
+        bumpRevision()
+        save()
     }
 
     func delete(_ ids: Set<UUID>) {
         let removed = items.filter { ids.contains($0.id) }
+        guard !removed.isEmpty else { return }
         items.removeAll { ids.contains($0.id) }
+        for item in removed { foldedCache.removeValue(forKey: item.id) }
         removePayloads(removed)
+        rebuildStats()
+        bumpRevision()
         save()
     }
 
     func clear() {
         let removed = items
         items = []
+        foldedCache.removeAll()
         removePayloads(removed)
+        rebuildStats()
+        bumpRevision()
         save()
     }
 
-    /// 按类型 + 关键字过滤；limit 用于分页加载。
+    /// 按类型 + 关键字过滤（支持空格分隔多关键词同时匹配）；limit 用于分页加载。
     func query(kind: ClipKind? = nil, text: String = "", limit: Int = .max) -> [ClipItem] {
-        let keyword = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens: [[UInt8]] = trimmed.isEmpty
+            ? []
+            : Self.fold(trimmed)
+                .split(whereSeparator: \.isWhitespace)
+                .map { Array($0.utf8) }
         var result: [ClipItem] = []
+        if limit < .max { result.reserveCapacity(min(limit, items.count)) }
         for item in items {
             if let kind, item.kind != kind { continue }
-            if !keyword.isEmpty {
-                let haystack = item.searchText.isEmpty ? item.preview : item.searchText
-                if haystack.range(of: keyword, options: [.caseInsensitive, .diacriticInsensitive]) == nil { continue }
+            if !tokens.isEmpty {
+                let haystack = foldedCache[item.id] ?? Self.foldUTF8(item.searchText.isEmpty ? item.preview : item.searchText)
+                var matched = true
+                for token in tokens {
+                    if !Self.containsUTF8(haystack, needle: token) {
+                        matched = false
+                        break
+                    }
+                }
+                if !matched { continue }
             }
             result.append(item)
             if result.count >= limit { break }
@@ -151,6 +192,12 @@ final class ClipboardStore {
 
     /// 淘汰超期与超量的条目（从最旧开始）
     func enforce(maxBytes: Int, retention: ClipRetention, now: Date = Date()) {
+        guard applyEnforce(maxBytes: maxBytes, retention: retention, now: now) else { return }
+        save()
+    }
+
+    @discardableResult
+    private func applyEnforce(maxBytes: Int, retention: ClipRetention, now: Date = Date()) -> Bool {
         var kept: [ClipItem] = []
         var removed: [ClipItem] = []
 
@@ -170,11 +217,14 @@ final class ClipboardStore {
             removed.append(kept.remove(at: index))
         }
 
-        guard !removed.isEmpty else { return }
+        guard !removed.isEmpty else { return false }
         items = kept
+        for item in removed { foldedCache.removeValue(forKey: item.id) }
         removePayloads(removed)
-        save()
+        rebuildStats()
+        bumpRevision()
         logger.info("清理剪贴板历史 \(removed.count) 条，剩余 \(kept.count) 条")
+        return true
     }
 
     private func removePayloads(_ items: [ClipItem]) {
@@ -184,35 +234,109 @@ final class ClipboardStore {
         }
     }
 
-    // MARK: - 落盘
+    // MARK: - 内存索引与统计
 
-    private func sortAndSave() {
-        items.sort { $0.usedAt > $1.usedAt }
-        save()
+    private func insertOrdered(_ item: ClipItem) {
+        if let pos = items.firstIndex(where: { item.usedAt >= $0.usedAt }) {
+            items.insert(item, at: pos)
+        } else {
+            items.append(item)
+        }
     }
 
-    /// 防抖写入；退出前用 flush() 落盘
+    private func rebuildStats() {
+        var counts: [ClipKind: Int] = [:]
+        var bytes = 0
+        for item in items {
+            counts[item.kind, default: 0] += 1
+            if item.payload != nil { bytes += item.size }
+        }
+        kindCounts = counts
+        storedBytes = bytes
+    }
+
+    private func rebuildFoldedCache() {
+        var cache: [UUID: [UInt8]] = [:]
+        cache.reserveCapacity(items.count)
+        for item in items {
+            let source = item.searchText.isEmpty ? item.preview : item.searchText
+            cache[item.id] = Self.foldUTF8(source)
+        }
+        foldedCache = cache
+    }
+
+    private func cacheFolded(for item: ClipItem) {
+        let source = item.searchText.isEmpty ? item.preview : item.searchText
+        foldedCache[item.id] = Self.foldUTF8(source)
+    }
+
+    private func bumpRevision() {
+        revision &+= 1
+    }
+
+    private static func foldUTF8(_ text: String) -> [UInt8] {
+        Array(fold(text).utf8)
+    }
+
+    private static func containsUTF8(_ haystack: [UInt8], needle: [UInt8]) -> Bool {
+        guard !needle.isEmpty else { return true }
+        guard haystack.count >= needle.count else { return false }
+        return haystack.withUnsafeBufferPointer { h in
+            needle.withUnsafeBufferPointer { n in
+                guard let hp = h.baseAddress, let np = n.baseAddress else { return false }
+                return memmem(hp, h.count, np, n.count) != nil
+            }
+        }
+    }
+
+    /// 预折叠字符串：纯 ASCII 走极速小写，含非 ASCII 时折叠大小写与音标，供 UTF-8 快速子串匹配。
+    private static func fold(_ text: String) -> String {
+        if text.utf8.allSatisfy({ $0 < 128 }) {
+            return text.lowercased()
+        }
+        return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
+
+    // MARK: - 落盘
+
+    /// 防抖异步写入（编码与原子写盘在后台串行队列执行，不阻塞主线程）；退出前用 flush() 同步落盘。
     private func save() {
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled, let self else { return }
-            self.write()
+            self.writeAsync()
         }
     }
 
     func flush() {
         saveTask?.cancel()
         saveTask = nil
-        write()
+        let snapshot = items
+        let root = self.root
+        let indexURL = self.indexURL
+        let logger = self.logger
+        ioQueue.sync {
+            Self.writeSnapshot(snapshot, root: root, indexURL: indexURL, logger: logger)
+        }
     }
 
-    private func write() {
+    private func writeAsync() {
+        let snapshot = items
+        let root = self.root
+        let indexURL = self.indexURL
+        let logger = self.logger
+        ioQueue.async {
+            Self.writeSnapshot(snapshot, root: root, indexURL: indexURL, logger: logger)
+        }
+    }
+
+    private nonisolated static func writeSnapshot(_ snapshot: [ClipItem], root: URL, indexURL: URL, logger: Logger) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let data = try encoder.encode(IndexFile(version: Self.indexVersion, items: items))
+            let data = try encoder.encode(IndexFile(version: Self.indexVersion, items: snapshot))
             try data.write(to: indexURL, options: .atomic)
         } catch {
             logger.error("写入剪贴板索引失败：\(error.localizedDescription)")
@@ -242,6 +366,9 @@ final class ClipboardStore {
             return manager.fileExists(atPath: root.appendingPathComponent(payload).path)
         }
         items.sort { $0.usedAt > $1.usedAt }
+        rebuildStats()
+        rebuildFoldedCache()
+        bumpRevision()
         cleanOrphans()
     }
 

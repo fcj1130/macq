@@ -346,6 +346,80 @@ func runProbe() {
            "改主密码后未落盘的改动仍在")
     expect(regStore.entry(orphanCandidate.id)?.title == "别变成孤儿", "改主密码后旧记录仍在")
 
+    // MARK: - 5e. 使用时间与排序
+    let usedRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("macq-used-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: usedRoot) }
+    let usedStore = PasswordStore(root: usedRoot)
+    try! usedStore.createVault(master: "pw")
+
+    var alpha = usedStore.addEntry(in: usedStore.defaultGroupID)
+    alpha.title = "Alpha"
+    usedStore.update(alpha)
+    var beta = usedStore.addEntry(in: usedStore.defaultGroupID)
+    beta.title = "Beta"
+    usedStore.update(beta)
+    var gamma = usedStore.addEntry(in: usedStore.defaultGroupID)
+    gamma.title = "Gamma"
+    usedStore.update(gamma)
+
+    expect(usedStore.entry(alpha.id)?.lastUsedAt == nil, "新记录没有使用时间")
+    expect(usedStore.entries(in: nil).map { $0.title } == ["Alpha", "Beta", "Gamma"],
+           "都没用过时按标题排", "\(usedStore.entries(in: nil).map { $0.title })")
+
+    usedStore.markUsed(gamma.id)
+    expect(usedStore.entry(gamma.id)?.lastUsedAt != nil, "markUsed 写入了时间")
+    expect(usedStore.entries(in: nil).first?.title == "Gamma", "用过的排最前")
+
+    Thread.sleep(forTimeInterval: 0.02)
+    usedStore.markUsed(alpha.id)
+    expect(usedStore.entries(in: nil).map { $0.title } == ["Alpha", "Gamma", "Beta"],
+           "倒序：最近用过的在前，没用过的按标题垫底",
+           "\(usedStore.entries(in: nil).map { $0.title })")
+
+    // 落盘往返
+    usedStore.saveNow()
+    let usedStore2 = PasswordStore(root: usedRoot)
+    try! usedStore2.unlock(master: "pw")
+    expect(usedStore2.entries(in: nil).first?.title == "Alpha", "使用时间能落盘并还原排序")
+
+    // 克隆不继承使用时间
+    let clonedUsed = usedStore.cloneEntry(alpha.id)!
+    expect(usedStore.entry(clonedUsed)?.lastUsedAt == nil, "克隆出来的记录不带使用时间")
+
+    // MARK: - 5f. 候选列表也按使用时间倒序
+    let candRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("macq-cand-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: candRoot) }
+    let candStore = PasswordStore(root: candRoot)
+    try! candStore.createVault(master: "pw")
+    var candA = candStore.addEntry(in: candStore.defaultGroupID)
+    candA.title = "站点 A"
+    candA.url = "https://example.com/login"
+    candStore.update(candA)
+    var candB = candStore.addEntry(in: candStore.defaultGroupID)
+    candB.title = "站点 B"
+    candB.url = "https://example.com/login"
+    candStore.update(candB)
+
+    let target = AutoTypeTarget(appName: "Safari", bundleID: "com.apple.Safari",
+                                windowTitle: "Login", browserURL: URL(string: "https://example.com/login"),
+                                pid: 1)
+    // 两条分数相同（同域名同路径），都没用过 → 按标题
+    let candBefore = PasswordMatcher.candidates(candStore.entries, target: target)
+    expect(candBefore.map { $0.title } == ["站点 A", "站点 B"], "同分且都没用过时按标题排", "\(candBefore.map { $0.title })")
+
+    Thread.sleep(forTimeInterval: 0.02)
+    candStore.markUsed(candB.id)
+    let candAfter = PasswordMatcher.candidates(candStore.entries, target: target)
+    expect(candAfter.first?.title == "站点 B", "同分时最近用过的排最前", "\(candAfter.map { $0.title })")
+
+    // 分数不同时仍然分数优先
+    var candC = candStore.addEntry(in: candStore.defaultGroupID)
+    candC.title = "站点 C"
+    candC.url = "https://other.example.org"
+    candStore.update(candC)
+    let mixed = PasswordMatcher.candidates(candStore.entries, target: target)
+    expect(mixed.first?.title == "站点 B", "分数更高的仍排在前面（不会被时间挤下去）", "\(mixed.map { $0.title })")
+
     // MARK: - 6. 密码生成器    // MARK: - 6. 密码生成器
 
     print("\n[6] 密码生成器")
@@ -356,6 +430,76 @@ func runProbe() {
     expect(generatedSymbols.count == 32, "带符号长度正确")
     let many = (0..<50).map { _ in PasswordGenerator.make(length: 16) }
     expect(Set(many).count == 50, "50 次生成互不重复")
+
+    // MARK: - 7. 回归：锁库落盘、未解锁改主密码不毁库、Safari 脚本、匹配防误杀、全库搜索
+
+    print("\n[7] 安全与交互回归")
+    let safeRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("macq-safe-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: safeRoot) }
+    let safeStore = PasswordStore(root: safeRoot)
+    try! safeStore.createVault(master: "pw-1")
+    var e1 = safeStore.addEntry(in: safeStore.defaultGroupID)
+    e1.title = "关键资产"
+    e1.secret = "top-secret"
+    safeStore.update(e1)
+    // 不调 saveNow，直接 lock()：必须先把防抖中的改动刷盘再锁
+    safeStore.lock()
+    try! safeStore.unlock(master: "pw-1")
+    expect(safeStore.entries.first?.title == "关键资产", "600ms 防抖内立刻 lock() 不丢改动")
+
+    // 未解锁时改主密码，再模拟退出 flush()：绝不能把空内存覆写进磁盘毁库
+    safeStore.lock()
+    try! safeStore.changeMaster(from: "pw-1", to: "pw-2")
+    expect(!safeStore.isUnlocked && safeStore.activeKey == nil, "未解锁改主密码后内存不残留密钥")
+    safeStore.flush()
+    try! safeStore.unlock(master: "pw-2")
+    expect(safeStore.entries.first?.title == "关键资产" && safeStore.entries.first?.secret == "top-secret",
+           "未解锁改主密码后 flush() 不毁库")
+
+    // Safari vs Chrome AppleScript 语法
+    let safariScript = AutoTypeTargetReader.browserURLScript(bundleID: "com.apple.Safari") ?? ""
+    let chromeScript = AutoTypeTargetReader.browserURLScript(bundleID: "com.google.Chrome") ?? ""
+    expect(safariScript.contains("current tab") && !safariScript.contains("active tab"), "Safari 使用 current tab")
+    expect(chromeScript.contains("active tab"), "Chrome 使用 active tab")
+
+    // 匹配防误杀：通用子域 login、URL 重定向参数子串、路径边界
+    let loginEntry = makeEntry(title: "公司 OA", user: "u", secret: "s", url: "https://login.acme.com/admin", group: groupID)
+    let redirectEntry = makeEntry(title: "Google", user: "u", secret: "s", url: "https://accounts.google.com/redirect?next=evil.com", group: groupID)
+    let otherLogin = AutoTypeTarget(appName: "Safari", bundleID: nil, windowTitle: "Other Site - Login", browserURL: nil, pid: 10)
+    let evilTarget = AutoTypeTarget(appName: "Safari", bundleID: nil, windowTitle: "Evil", browserURL: URL(string: "https://evil.com"), pid: 11)
+    let acmeTitle = AutoTypeTarget(appName: "Safari", bundleID: nil, windowTitle: "ACME 内部系统", browserURL: nil, pid: 12)
+    let adminHelp = AutoTypeTarget(appName: "Safari", bundleID: nil, windowTitle: "Help", browserURL: URL(string: "https://login.acme.com/admin-help"), pid: 13)
+    let adminExact = AutoTypeTarget(appName: "Safari", bundleID: nil, windowTitle: "Admin", browserURL: URL(string: "https://login.acme.com/admin/users"), pid: 14)
+    expect(PasswordMatcher.score(loginEntry, target: otherLogin) == 0, "login.acme.com 不凭通用词 login 误命中无关登录页")
+    expect(PasswordMatcher.score(redirectEntry, target: evilTarget) == 0, "URL 查询参数里的域名不触发误命中")
+    expect(PasswordMatcher.score(loginEntry, target: acmeTitle) > 0, "login.acme.com 仍能提取主域 acme 命中标题")
+    expect(PasswordMatcher.score(loginEntry, target: adminExact) > PasswordMatcher.score(loginEntry, target: adminHelp),
+           "路径边界 /admin 命中 /admin/users 而不误加分给 /admin-help")
+
+    // 异常高迭代次数拦截
+    let badIterFile = VaultFile(version: 1, kdf: VaultCrypto.kdfName, iterations: 99_999_999,
+                                salt: Data(repeating: 1, count: 16).base64EncodedString(),
+                                box: Data(repeating: 2, count: 32).base64EncodedString())
+    do {
+        _ = try VaultCrypto.open(badIterFile, master: "pw")
+        expect(false, "超高 iterations 应当被拦截")
+    } catch {
+        expect(true, "超高 iterations 已被安全拦截")
+    }
+
+    // AutoTypeRunner.prepare + cancel 联动
+    let serial = AutoTypeRunner.prepare()
+    expect(AutoTypeRunner.isValid(serial), "新预占序号有效")
+    AutoTypeRunner.cancel()
+    expect(!AutoTypeRunner.isValid(serial), "cancel() 后等待中的序号立刻失效")
+
+    // markUsed 后草稿不算未保存修改，且保存草稿不抹掉已记录的 lastUsedAt
+    let beforeUseDraft = safeStore.entries[0]
+    safeStore.markUsed(beforeUseDraft.id)
+    let afterUseStored = safeStore.entry(beforeUseDraft.id)!
+    expect(afterUseStored.hasSameEditableContent(as: beforeUseDraft), "仅 lastUsedAt 变化不误报未保存修改")
+    safeStore.update(beforeUseDraft)
+    expect(safeStore.entry(beforeUseDraft.id)?.lastUsedAt != nil, "保存旧草稿不会把刚记录的 lastUsedAt 抹回 nil")
 }
 
 MainActor.assumeIsolated { runProbe() }

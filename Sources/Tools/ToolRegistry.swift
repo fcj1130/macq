@@ -17,6 +17,7 @@ enum ToolRegistry {
             ToolDefinition.screenshotID: model.screenshot,
             ToolDefinition.speechToTextID: model.speechToText,
             ToolDefinition.magicPasswordID: model.magicPassword,
+            ToolDefinition.magicSearchID: model.magicSearch,
         ]
     }
 
@@ -38,6 +39,8 @@ enum ToolRegistry {
             SpeechToTextView(tool: model.speechToText)
         case ToolDefinition.magicPasswordID:
             MagicPasswordView(tool: model.magicPassword)
+        case ToolDefinition.magicSearchID:
+            MagicSearchView(tool: model.magicSearch)
         default:
             ContentUnavailableView(
                 AppLanguage.localized("开发中"),

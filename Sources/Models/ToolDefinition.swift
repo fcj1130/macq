@@ -26,6 +26,7 @@ extension ToolDefinition {
     static let screenshotID = "screenshot"
     static let speechToTextID = "speech-to-text"
     static let magicPasswordID = "magic-password"
+    static let magicSearchID = "magic-search"
 
     /// 工具中心的全量目录。后续新工具在此注册。
     static let catalog: [ToolDefinition] = [
@@ -48,6 +49,13 @@ extension ToolDefinition {
             name: "魔法剪贴板",
             summary: "剪贴板历史、类型分类、搜索与快捷键调用",
             icon: "doc.on.clipboard",
+            implemented: true
+        ),
+        ToolDefinition(
+            id: magicSearchID,
+            name: "魔法搜索",
+            summary: "全局快捷键唤出，输入即搜全盘文件",
+            icon: "sparkle.magnifyingglass",
             implemented: true
         ),
         ToolDefinition(

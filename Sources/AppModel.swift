@@ -16,6 +16,7 @@ final class AppModel {
     let screenshot: ScreenshotTool
     let speechToText: SpeechToText
     let magicPassword: MagicPassword
+    let magicSearch: MagicSearch
 
     /// 我的工具：按用户排好的顺序存 id
     private(set) var addedToolOrder: [String]
@@ -25,7 +26,7 @@ final class AppModel {
     private static let legacyStorageKey = "addedToolIDs"
 
     /// 可注入实例：探针需要把工具指向临时存储，避免读写真实数据
-    init(magicMouse: MagicMouse? = nil, magicClipboard: MagicClipboard? = nil, magicRightClick: MagicRightClick? = nil, devToolbox: DevToolbox? = nil, screenshot: ScreenshotTool? = nil, speechToText: SpeechToText? = nil, magicPassword: MagicPassword? = nil) {
+    init(magicMouse: MagicMouse? = nil, magicClipboard: MagicClipboard? = nil, magicRightClick: MagicRightClick? = nil, devToolbox: DevToolbox? = nil, screenshot: ScreenshotTool? = nil, speechToText: SpeechToText? = nil, magicPassword: MagicPassword? = nil, magicSearch: MagicSearch? = nil) {
         self.magicMouse = magicMouse ?? .shared
         self.magicClipboard = magicClipboard ?? .shared
         self.magicRightClick = magicRightClick ?? .shared
@@ -33,6 +34,7 @@ final class AppModel {
         self.screenshot = screenshot ?? .shared
         self.speechToText = speechToText ?? .shared
         self.magicPassword = magicPassword ?? .shared
+        self.magicSearch = magicSearch ?? .shared
         let defaults = UserDefaults.standard
         addedToolOrder = defaults.stringArray(forKey: Self.storageKey)
             ?? defaults.stringArray(forKey: Self.legacyStorageKey)

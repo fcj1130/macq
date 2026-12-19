@@ -19,9 +19,6 @@ struct AutoTypeTarget {
 @MainActor
 enum AutoTypeTargetReader {
     private static let log = Logger(subsystem: "com.mymy.macq", category: "autotype-target")
-    /// 同一浏览器的 URL 缓存几秒。热键按得快时不必每次都跑 AppleScript
-    private static var urlCache: [String: (url: URL?, at: Date)] = [:]
-    private static let cacheTTL: TimeInterval = 3
 
     /// AppleScript 能取到「当前标签页 URL」的浏览器（Firefox 不支持，只走向标题匹配）
     static let browsers: [String: String] = [
@@ -33,6 +30,12 @@ enum AutoTypeTargetReader {
         "com.brave.Browser": "Brave Browser",
         "com.vivaldi.Vivaldi": "Vivaldi",
         "company.thebrowser.Browser": "Arc",
+    ]
+
+    /// Safari 系的 AppleScript 属性名是 current tab，Chromium/Arc 系是 active tab。
+    private static let safariBundleIDs: Set<String> = [
+        "com.apple.Safari",
+        "com.apple.SafariTechnologyPreview",
     ]
 
     static func current() -> AutoTypeTarget? {
@@ -62,33 +65,34 @@ enum AutoTypeTargetReader {
         return text
     }
 
-    /// 当前标签页 URL（非浏览器 / 未授权 / 脚本失败 → nil）
-    static func browserURL(bundleID: String) -> URL? {
+    /// 生成读取当前标签页 URL 的 AppleScript（便于测试校验 Safari 与 Chromium 语法差异）。
+    static func browserURLScript(bundleID: String) -> String? {
         guard let appName = browsers[bundleID] else { return nil }
-        if let hit = urlCache[bundleID], Date().timeIntervalSince(hit.at) < cacheTTL {
-            return hit.url
-        }
-        let script = """
+        let tabExpr = safariBundleIDs.contains(bundleID) ? "current tab" : "active tab"
+        return """
         with timeout of 1 seconds
             tell application "\(appName)"
                 if (count of windows) = 0 then return ""
-                return URL of active tab of front window
+                return URL of \(tabExpr) of front window
             end tell
         end timeout
         """
+    }
+
+    /// 当前标签页 URL（非浏览器 / 未授权 / 脚本失败 → nil）。
+    /// 不按 bundleID 缓存：用户 1~2 秒内切标签页再按热键时，缓存会把上一站点的密码填进新站点。
+    static func browserURL(bundleID: String) -> URL? {
+        guard let script = browserURLScript(bundleID: bundleID) else { return nil }
         var error: NSDictionary?
         guard let result = NSAppleScript(source: script)?.executeAndReturnError(&error) else {
             // 用户拒绝自动化授权时 AppleScript 会一直失败：只记 debug，不打扰
             if let error { log.debug("读取浏览器 URL 失败：\(error.description, privacy: .public)") }
-            urlCache[bundleID] = (nil, Date())
             return nil
         }
         let text = result.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !text.isEmpty, let url = URL(string: text) else {
-            urlCache[bundleID] = (nil, Date())
             return nil
         }
-        urlCache[bundleID] = (url, Date())
         return url
     }
 }
@@ -110,30 +114,57 @@ enum PasswordMatcher {
         return result.isEmpty ? nil : result
     }
 
+    /// 过于宽泛的常见词不单独作为域名/标题兜底命中条件，避免无关登录页误触发唯一命中。
+    private static let genericTokens: Set<String> = [
+        "login", "signin", "sign", "auth", "oauth", "sso", "account", "accounts",
+        "mail", "email", "portal", "admin", "app", "web", "api", "www",
+        "home", "index", "user", "pass", "password", "secure", "console",
+        "dashboard", "panel", "com", "net", "org", "cn", "gov", "edu",
+    ]
+
+    /// 从归一化域名里抽出最有辨识度的主体段（如 login.company.com → company，避免拿 "login" 乱命中）。
+    private static func domainStem(of host: String) -> String? {
+        let parts = host.split(separator: ".").map(String.init)
+        guard !parts.isEmpty else { return nil }
+        let candidates = parts.count >= 2 ? Array(parts.dropLast()) : parts
+        return candidates.reversed().first { $0.count > 2 && !genericTokens.contains($0) }
+    }
+
     /// 条目与目标的匹配分；0 表示不相关（不进候选）
     static func score(_ entry: PasswordEntry, target: AutoTypeTarget) -> Int {
         var score = 0
         let title = target.windowTitle.lowercased()
-        let entryHost = host(of: entry.url)
+        let trimmedURL = entry.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entryHost = host(of: trimmedURL)
         let targetHost = target.browserURL?.host?.lowercased()
 
         if let entryHost, let targetHost {
             let normalizedTarget = targetHost.hasPrefix("www.") ? String(targetHost.dropFirst(4)) : targetHost
+            let domainMatched: Bool
             if entryHost == normalizedTarget {
                 score += 100
+                domainMatched = true
             } else if normalizedTarget.hasSuffix("." + entryHost) {
                 score += 80          // 子域名：mail.github.com ↔ github.com
+                domainMatched = true
             } else if entryHost.hasSuffix("." + normalizedTarget) {
                 score += 70          // 反过来：记录里填的是子域名
-            } else if entry.url.lowercased().contains(normalizedTarget) {
-                score += 25
+                domainMatched = true
+            } else {
+                domainMatched = false
             }
 
-            // 路径越接近越优先（只加一点，够区分同域名下的多个账号）
-            if let entryURL = URL(string: entry.url.contains("://") ? entry.url : "https://\(entry.url)"),
+            // 仅在域名已匹配时按路径边界微调加分（避免 /admin 误配 /admin-help）
+            if domainMatched,
+               let entryURL = URL(string: trimmedURL.contains("://") ? trimmedURL : "https://\(trimmedURL)"),
                let targetPath = target.browserURL?.path,
-               !entryURL.path.isEmpty, entryURL.path != "/", targetPath.hasPrefix(entryURL.path) {
-                score += 15
+               !entryURL.path.isEmpty, entryURL.path != "/" {
+                let ep = entryURL.path
+                if targetPath == ep
+                    || (ep.hasSuffix("/") && targetPath.hasPrefix(ep))
+                    || targetPath.hasPrefix(ep + "/") {
+                    score += 15
+                }
             }
         }
 
@@ -142,8 +173,11 @@ enum PasswordMatcher {
             if title.contains(entryTitle) {
                 score += 60
             } else {
-                // 标题词重叠：窗口标题通常长得多（「Inbox - mail@example.com - Gmail」）
-                let words = entryTitle.split(whereSeparator: { " -_/|()[]{}·.,".contains($0) }).filter { $0.count > 2 }
+                // 标题词重叠：过滤通用泛词，防止「My Login」在任意登录页乱命中
+                let words = entryTitle
+                    .split(whereSeparator: { " -_/|()[]{}·.,".contains($0) })
+                    .map(String.init)
+                    .filter { $0.count > 2 && !genericTokens.contains($0) }
                 if !words.isEmpty {
                     let hits = words.filter { title.contains($0) }.count
                     let ratio = Double(hits) / Double(words.count)
@@ -152,10 +186,9 @@ enum PasswordMatcher {
             }
         }
 
-        // 域名主体出现在窗口标题里（「GitHub - Pull requests」）：记录没填 URL 时的兜底
-        if score == 0, let entryHost {
-            let stem = entryHost.split(separator: ".").first.map(String.init) ?? entryHost
-            if stem.count > 2, title.contains(stem) { score += 35 }
+        // 域名主体出现在窗口标题里（「GitHub - Pull requests」）：没读到浏览器 URL 时的兜底
+        if score == 0, let entryHost, let stem = domainStem(of: entryHost), title.contains(stem) {
+            score += 35
         }
 
         for tag in entry.tags {
@@ -175,7 +208,11 @@ enum PasswordMatcher {
             .map { ($0, score($0, target: target)) }
             .filter { $0.1 > 0 }
             .sorted { lhs, rhs in
+                // 匹配分优先（别把不相关的排到前面），同分时最近用过的靠前
                 if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                let left = lhs.0.lastUsedAt ?? .distantPast
+                let right = rhs.0.lastUsedAt ?? .distantPast
+                if left != right { return left > right }
                 return lhs.0.title.localizedStandardCompare(rhs.0.title) == .orderedAscending
             }
             .map(\.0)
@@ -367,18 +404,34 @@ enum AutoTypeRunner {
     /// 相邻两个字符之间的间隔（毫秒）。短一点无妨，只要不一次性塞多个字符。
     static let characterDelay = 15
 
-    /// 当前这一次输入的序号。自增一次 = 让还在排队的后续事件全部作废。
+    /// 当前这一次输入的序号。自增一次 = 让还在排队（含等待前台回位）的后续事件全部作废。
     private static var runSerial = 0
 
-    static func run(events: [AutoTypeEvent], targetPID: pid_t) {
+    /// 预占一个新序号（用于 waitThenType 阶段，这样锁定或新热键 cancel() 能中止尚未开打的等待）
+    static func prepare() -> Int {
+        runSerial += 1
+        return runSerial
+    }
+
+    static func isValid(_ serial: Int) -> Bool {
+        serial == runSerial
+    }
+
+    static func run(events: [AutoTypeEvent], targetPID: pid_t, serial: Int? = nil) {
         guard SystemPermissions.trusted else {
             log.error("缺少辅助功能权限，自动输入无法进行")
             return
         }
+        let activeSerial: Int
+        if let serial {
+            guard serial == runSerial else { return }
+            activeSerial = serial
+        } else {
+            runSerial += 1
+            activeSerial = runSerial
+        }
         resetModifiers()
-        runSerial += 1
-        let serial = runSerial
-        post(expandText(events), index: 0, serial: serial)
+        post(expandText(events), index: 0, serial: activeSerial, targetPID: targetPID)
     }
 
     /// 中止正在进行的自动输入（锁定、关浮层时调用）。
@@ -398,14 +451,24 @@ enum AutoTypeRunner {
     private static func expandText(_ events: [AutoTypeEvent]) -> [AutoTypeEvent] {
         events.flatMap { event -> [AutoTypeEvent] in
             guard case .text(let text) = event else { return [event] }
-            return text.map { .text(String($0)) }
+            return text.map { char -> AutoTypeEvent in
+                if char == "\n" || char == "\r" || char == "\r\n" {
+                    return .key(CGKeyCode(kVK_Return))
+                }
+                return .text(String(char))
+            }
         }
     }
 
-    private static func post(_ events: [AutoTypeEvent], index: Int, serial: Int) {
+    private static func post(_ events: [AutoTypeEvent], index: Int, serial: Int, targetPID: pid_t) {
         guard serial == runSerial else { return }
         guard index < events.count else {
             log.info("自动输入完成，共 \(events.count) 个事件")
+            return
+        }
+        // 每一步发送前核对前台进程仍是目标 app：中途弹通知或切窗口立刻中止，防止把密码打进别的窗口。
+        if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front != targetPID {
+            log.error("前台应用已从 pid \(targetPID, privacy: .public) 切到 \(front, privacy: .public)，中止自动输入")
             return
         }
         var wait = stepDelay
@@ -423,7 +486,7 @@ enum AutoTypeRunner {
             wait = characterDelay
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(wait)) {
-            MainActor.assumeIsolated { post(events, index: index + 1, serial: serial) }
+            MainActor.assumeIsolated { post(events, index: index + 1, serial: serial, targetPID: targetPID) }
         }
     }
 
@@ -497,9 +560,15 @@ enum AutoTypeRunner {
         sendFlagsChanged(CGKeyCode(kVK_Command), flags: [])
     }
 
-    /// 开跑前清掉可能残留的修饰键状态（上次注入被中断会留下按住的 ⌘/⌥/⇧）
+    /// 开跑前清掉可能残留的左右修饰键状态（上次注入被中断或松手较慢会留下按住的 ⌘/⌥/⇧/⌃）
     static func resetModifiers() {
-        for code in [kVK_Command, kVK_Shift, kVK_Option, kVK_Control] {
+        let codes = [
+            kVK_Command, kVK_RightCommand,
+            kVK_Shift, kVK_RightShift,
+            kVK_Option, kVK_RightOption,
+            kVK_Control, kVK_RightControl,
+        ]
+        for code in codes {
             sendFlagsChanged(CGKeyCode(code), flags: [])
         }
         Thread.sleep(forTimeInterval: 0.02)

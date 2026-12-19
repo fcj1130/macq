@@ -22,17 +22,15 @@ enum VaultKeychain {
             kSecValueData as String: data,
         ]
         // 让系统自己把关：带上 .biometryCurrentSet 后，取这条数据必须先过指纹，
-        // 否则光在应用层验指纹等于没验——任何能跑代码的进程都能直接从钥匙串读走密钥。
+        // 若创建访问控制失败（无生物识别硬件），直接不写入钥匙串，避免降级成无指纹保护。
         var error: Unmanaged<CFError>?
-        if let access = SecAccessControlCreateWithFlags(nil,
-                                                        kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                                                        .biometryCurrentSet,
-                                                        &error) {
-            query[kSecAttrAccessControl as String] = access
-        } else {
-            // 没有可用的生物识别硬件时退回普通保护，至少不丢功能
-            query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        guard let access = SecAccessControlCreateWithFlags(nil,
+                                                           kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                                           .biometryCurrentSet,
+                                                           &error) else {
+            return false
         }
+        query[kSecAttrAccessControl as String] = access
         return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
     }
 
@@ -62,16 +60,20 @@ enum VaultKeychain {
         SecItemDelete(query as CFDictionary)
     }
 
-    /// 只查条目在不在，不取数据——取数据会触发指纹认证
+    /// 只查条目在不在，不取数据——并显式禁用交互弹窗，防止仅渲染按钮时触发指纹认证
     static var hasKey: Bool {
+        let context = LAContext()
+        context.interactionNotAllowed = true
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecReturnData as String: false,
             kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: context,
         ]
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        return status == errSecSuccess || status == errSecInteractionNotAllowed
     }
 }
 
@@ -96,6 +98,8 @@ final class PasswordStore {
 
     private let logger = Logger(subsystem: "com.mymy.macq", category: "vault")
     private var key: SymmetricKey?
+    /// 仅在已解锁时暴露派生密钥，供开启 Touch ID 开关时即时写入钥匙串
+    var activeKey: SymmetricKey? { isUnlocked ? key : nil }
     private var iterations = VaultCrypto.defaultIterations
     /// 当前文件用的盐。缓存起来省得每次保存都重读整个 vault 文件解析 JSON
     private var cachedSalt: Data?
@@ -187,8 +191,10 @@ final class PasswordStore {
     }
 
     func lock() {
-        saveTask?.cancel()
-        saveTask = nil
+        // 若 600ms 防抖窗口里还有未落盘改动，锁定前先同步刷盘，避免刚改完立刻锁库丢数据。
+        if saveTask != nil {
+            flush()
+        }
         key = nil
         cachedSalt = nil
         groups = []
@@ -198,13 +204,16 @@ final class PasswordStore {
         logger.info("vault 已锁定")
     }
 
-    /// 改主密码：先用旧口令解一次验证，再换盐换密钥重写整个文件
-    func changeMaster(from old: String, to new: String) throws {
+    /// 改主密码：先用旧口令解一次验证，再换盐换密钥重写整个文件；返回新派生密钥供钥匙串刷新。
+    @discardableResult
+    func changeMaster(from old: String, to new: String) throws -> SymmetricKey {
         guard let file = Self.readFile(vaultURL) else { throw VaultError.corrupt }
         let (data, _) = try VaultCrypto.open(file, master: old)
         var document = try decode(data)
         // 内存里的状态才是最新的。直接拿磁盘内容重写会把「600ms 防抖窗口内还没落盘的改动」全部丢掉。
         if isUnlocked {
+            saveTask?.cancel()
+            saveTask = nil
             document.groups = groups
             document.entries = entries
             document.sequences = sequences
@@ -212,10 +221,17 @@ final class PasswordStore {
         let salt = VaultCrypto.randomSalt()
         let derived = try VaultCrypto.deriveKey(from: new, salt: salt, iterations: iterations)
         try write(document, key: derived, salt: salt)
-        key = derived
-        // 旧密钥缓存立刻失效
+        if isUnlocked {
+            key = derived
+        } else {
+            // 未解锁时绝不能把 key / cachedSalt 留在内存，否则退出 flush 会把空模型写进磁盘毁库。
+            key = nil
+            cachedSalt = nil
+        }
+        // 旧密钥缓存立刻失效（由上层按 biometricEnabled 决定是否写入新密钥）
         VaultKeychain.remove()
         logger.info("主密码已更换，旧密钥缓存已清除")
+        return derived
     }
 
     private func apply(_ document: PasswordVaultDocument, key: SymmetricKey, file: VaultFile) {
@@ -317,15 +333,31 @@ final class PasswordStore {
         copy.title = title
         copy.createdAt = Date()
         copy.updatedAt = Date()
+        copy.lastUsedAt = nil
         entries.append(copy)
         scheduleSave()
         return copy.id
+    }
+
+    /// 自动输入成功打出去之后调用：更新使用时间，列表按它倒序排
+    func markUsed(_ id: UUID) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].lastUsedAt = Date()
+        scheduleSave()
     }
 
     func update(_ entry: PasswordEntry) {
         guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
         var updated = entry
         updated.normalizeTags()
+        // 保留库里最新的使用时间：防止表单草稿保存时把刚才自动输入记下的 lastUsedAt 覆盖回旧值。
+        if let existingUsed = entries[index].lastUsedAt {
+            if let incomingUsed = updated.lastUsedAt {
+                updated.lastUsedAt = max(existingUsed, incomingUsed)
+            } else {
+                updated.lastUsedAt = existingUsed
+            }
+        }
         updated.updatedAt = Date()
         entries[index] = updated
         scheduleSave()
@@ -487,10 +519,16 @@ final class PasswordStore {
     }
 
     /// 某分组下的记录。分组只有一级，不用递归。
+    /// 排序：最近用过的在前，从没用过的按标题排在后面。
     func entries(in groupID: UUID?) -> [PasswordEntry] {
         entries
             .filter { groupID == nil || $0.groupID == groupID }
-            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            .sorted { lhs, rhs in
+                let left = lhs.lastUsedAt ?? .distantPast
+                let right = rhs.lastUsedAt ?? .distantPast
+                if left != right { return left > right }
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            }
     }
 
     /// 关键字搜索（标题/用户名/URL/备注/标签），可在某分组范围内收窄
@@ -513,7 +551,7 @@ final class PasswordStore {
     }
 
     func saveNow() {
-        guard let key else { return }
+        guard isUnlocked, let key else { return }
         var document = PasswordVaultDocument()
         document.groups = groups
         document.entries = entries

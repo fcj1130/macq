@@ -16,13 +16,38 @@ final class PickerState {
     var selected = 0
     /// 每次唤起自增：视图据此把搜索框焦点收回来、滚动回顶部
     var presentation = 0
+    /// 是否正在展示「清空历史」确认弹窗（弹窗期间窗口短暂失焦，不自动收起浮层）
+    var isConfirmingClear = false
+
+    private struct CacheKey: Equatable {
+        let revision: UInt64
+        let kind: ClipKind?
+        let query: String
+        let limit: Int
+    }
+
+    @ObservationIgnored private var cachedItems: [ClipItem] = []
+    @ObservationIgnored private var cacheKey: CacheKey?
 
     func resetForPresentation() {
         query = ""
         kind = nil
         limit = 200
         selected = 0
+        isConfirmingClear = false
         presentation += 1
+    }
+
+    /// 缓存当前可见条目：同一渲染帧或按 ↑↓ 切选中行时 0 次重复搜索。
+    func visibleItems(in store: ClipboardStore) -> [ClipItem] {
+        let key = CacheKey(revision: store.revision, kind: kind, query: query, limit: limit)
+        if cacheKey == key {
+            return cachedItems
+        }
+        let result = store.query(kind: kind, text: query, limit: limit)
+        cacheKey = key
+        cachedItems = result
+        return result
     }
 }
 
@@ -41,7 +66,8 @@ final class ClipboardPickerWindow: NSObject, NSWindowDelegate {
     private let tool: MagicClipboard
     let state = PickerState()
 
-    private var keyMonitor: Any?
+    private nonisolated(unsafe) var keyMonitor: Any?
+    private var hasCenteredFallback = false
     /// 浮层语义：失去键盘焦点就收起（点别处、切 app、点桌面）
     var onFocusLost: (() -> Void)?
     /// 唤起前的最前台 app：用鼠标点窗口会让系统把 macq 激活（主窗口跟到前台、原 app 掉焦点），
@@ -78,6 +104,12 @@ final class ClipboardPickerWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    deinit {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+    }
+
     // MARK: - 显示 / 隐藏
 
     var isVisible: Bool { window.isVisible }
@@ -88,6 +120,19 @@ final class ClipboardPickerWindow: NSObject, NSWindowDelegate {
     func show() {
         // 每次唤起都是一份干净的状态：关键字清空、类型回到「全部」、选中回到第一条
         state.resetForPresentation()
+
+        // 首次尚无自动保存位置时居中偏上，避免从左下角 (0,0) 冒出
+        if !hasCenteredFallback, UserDefaults.standard.string(forKey: "NSWindow Frame ClipboardPickerWindow") == nil {
+            let screen = (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?.visibleFrame
+                ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let size = window.frame.size
+            let origin = NSPoint(
+                x: (screen.midX - size.width / 2).rounded(),
+                y: (screen.minY + (screen.height - size.height) * 0.6).rounded()
+            )
+            window.setFrameOrigin(origin)
+            hasCenteredFallback = true
+        }
 
         // 记住唤起前谁在最前台。点窗口内部（而不是按键盘）时，系统会把 macq 激活，
         // 这时原来的 app 就掉了焦点 —— 收起时要还给它，不然粘贴打到我们自己窗口上。
@@ -132,9 +177,11 @@ final class ClipboardPickerWindow: NSObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        // 延后一拍再收：右键菜单跟踪、拖拽等场景会短暂失焦又不恢复，那时不该收窗口
+        // 延后一拍再收：右键菜单跟踪、拖拽、清空历史确认弹窗等场景短暂失焦，不该收起浮层
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.window.isKeyWindow else { return }
+            guard let self, !self.window.isKeyWindow,
+                  !self.state.isConfirmingClear, self.window.attachedSheet == nil
+            else { return }
             self.hide()
             self.onFocusLost?()
         }
@@ -149,6 +196,11 @@ final class ClipboardPickerWindow: NSObject, NSWindowDelegate {
     @discardableResult
     func handle(_ event: NSEvent) -> Bool {
         guard event.window === window, window.isVisible else { return false }
+
+        // 中文输入法正在组词上屏时，放行 ↑↓ / ⏎ / Esc 给输入法，避免回车上屏直接把第一条粘出去
+        if let tv = window.firstResponder as? NSTextView, tv.hasMarkedText() {
+            return false
+        }
 
         switch event.keyCode {
         case 126: return move(-1)                       // ↑
@@ -200,6 +252,6 @@ final class ClipboardPickerWindow: NSObject, NSWindowDelegate {
     }
 
     private var visibleItems: [ClipItem] {
-        tool.store.query(kind: state.kind, text: state.query, limit: state.limit)
+        state.visibleItems(in: tool.store)
     }
 }

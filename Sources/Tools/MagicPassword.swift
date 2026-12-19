@@ -56,7 +56,11 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     var biometricEnabled: Bool {
         didSet {
             settings.set(biometricEnabled, "biometric")
-            if !biometricEnabled { VaultKeychain.remove() }
+            if biometricEnabled {
+                if let key = store.activeKey { rememberKeyForBiometrics(key) }
+            } else {
+                VaultKeychain.remove()
+            }
         }
     }
 
@@ -110,12 +114,12 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
 
         hotKey.onFire = { [weak self] in self?.fire() }
         doubleTap.onFire = { [weak self] in self?.fire() }
+        // queue: nil 保证退出前同步刷盘；保留受指纹保护的钥匙串缓存，重启应用后仍可直接 Touch ID 解锁。
         terminateObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.store.flush()
-                VaultKeychain.remove()
             }
         }
         sync()
@@ -218,7 +222,8 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
                                                       localizedReason: context.localizedReason)
             guard ok else { return false }
             try store.unlockWithCachedKey(context: context)
-            noteActivity()
+            resetActivity()
+            startIdleTimer()
             logger.info("Touch ID 解锁成功")
             return true
         } catch {
@@ -291,6 +296,11 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
 
     private func fire() {
         guard enabled, !recorder.isRecording else { return }
+        AutoTypeRunner.cancel()
+        if isPickerVisible {
+            dismissPicker()
+            return
+        }
         guard store.hasVault else {
             // 还没建库：把主界面叫出来让用户先设主密码
             AppShell.shared.showMainWindow()
@@ -319,8 +329,20 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
         }
     }
 
-    /// 把某条记录打进当前前台 app
-    func type(_ entry: PasswordEntry) {
+    /// 复制密码到剪贴板：打上防剪贴板管理器记录的 Concealed/Transient 标记，不自动清空剪贴板。
+    func copySecret(_ text: String) {
+        guard !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        noteActivity()
+    }
+
+    /// 把某条记录打进当前前台 app；返回 true 表示走自动输入，false 表示无目标窗口已复制密码到剪贴板。
+    @discardableResult
+    func type(_ entry: PasswordEntry) -> Bool {
         // 优先级：条目自定义 > 分组 > 全局默认
         let resolved = AutoTypeSequence.resolve(
             entry: entry,
@@ -332,22 +354,27 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
         let groupName = store.path(of: entry.groupID)
         let events = AutoTypeSequence.events(sequence, entry: entry, groupName: groupName)
         let target = pendingTarget ?? AutoTypeTargetReader.current()
+        pendingTarget = nil
+        pendingCandidates = []
         noteActivity()
         hidePicker()
         guard let pid = target?.pid else {
-            // 没有目标（热键按下时最前面是我们自己）：只把内容复制到剪贴板，避免打到错误窗口
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(entry.secret, forType: .string)
+            // 没有目标（热键按下时最前面是我们自己）：把密码复制到剪贴板，避免打到错误窗口
+            copySecret(entry.secret)
+            store.markUsed(entry.id)
             logger.info("没有可输入的窗口，已复制到剪贴板")
-            return
+            return false
         }
         logger.info("自动输入到 pid \(pid, privacy: .public)，来源=\(resolved.source.rawValue, privacy: .public)，序列=\(sequence, privacy: .public)")
-        Self.waitThenType(events: events, targetPID: pid, attempts: 20)
+        store.markUsed(entry.id)
+        let serial = AutoTypeRunner.prepare()
+        Self.waitThenType(events: events, targetPID: pid, attempts: 20, serial: serial)
+        return true
     }
 
     /// 等目标 app 真的回到最前台再敲键（浮层收起、焦点回位之间有几十毫秒）
-    private static func waitThenType(events: [AutoTypeEvent], targetPID: pid_t, attempts: Int) {
+    private static func waitThenType(events: [AutoTypeEvent], targetPID: pid_t, attempts: Int, serial: Int) {
+        guard AutoTypeRunner.isValid(serial) else { return }
         let own = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         if front != targetPID {
@@ -360,23 +387,25 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
                 app.activate()
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                waitThenType(events: events, targetPID: targetPID, attempts: attempts - 1)
+                waitThenType(events: events, targetPID: targetPID, attempts: attempts - 1, serial: serial)
             }
             return
         }
-        AutoTypeRunner.run(events: events, targetPID: targetPID)
+        AutoTypeRunner.run(events: events, targetPID: targetPID, serial: serial)
     }
 
     /// 锁定 vault。自动输入是排队在主队列里逐条发的，不清掉会继续往目标窗口敲。
     func lockVault() {
         AutoTypeRunner.cancel()
+        dismissPicker()
         store.lock()
     }
 
-    /// 从选择框里选了一条
-    func choose(_ entry: PasswordEntry) {
+    /// 从选择框或主界面选了一条；返回值同 type(_:)
+    @discardableResult
+    func choose(_ entry: PasswordEntry) -> Bool {
         pendingCandidates = []
-        type(entry)
+        return type(entry)
     }
 
     // MARK: - 浮层
@@ -384,13 +413,21 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     func showPicker(phase: PasswordPickerWindow.Phase) {
         if picker == nil {
             let window = PasswordPickerWindow(tool: self)
-            window.onFocusLost = { [weak self] in self?.hidePicker() }
+            window.onFocusLost = { [weak self] in self?.dismissPicker() }
+            window.onCancel = { [weak self] in self?.dismissPicker() }
             picker = window
         }
         picker?.show(phase: phase)
     }
 
     func hidePicker() { picker?.hide() }
+
+    /// 主动取消或失焦关闭浮层：一并清理 pendingTarget，防止之后在主窗口误打进陈旧目标。
+    func dismissPicker() {
+        pendingTarget = nil
+        pendingCandidates = []
+        picker?.hide()
+    }
 
     var isPickerVisible: Bool { picker?.isVisible ?? false }
 
@@ -418,7 +455,10 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     }
 
     func changeMaster(from old: String, to new: String) throws {
-        try store.changeMaster(from: old, to: new)
+        let derived = try store.changeMaster(from: old, to: new)
+        if biometricEnabled, store.isUnlocked {
+            rememberKeyForBiometrics(derived)
+        }
         noteActivity()
     }
 

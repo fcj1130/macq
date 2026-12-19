@@ -1,0 +1,159 @@
+import AppKit
+import SwiftUI
+
+// 魔法搜索探针：只看这个工具。
+// 覆盖 1) 扫盘与名字去重 2) 签名预筛不漏 3) 排序 4) 缓存往返 5) 增量刷新 6) 浮窗渲染
+
+MainActor.assumeIsolated {
+    let root = URL(fileURLWithPath: "/tmp/macq-probe-search").resolvingSymlinksInPath()
+    let manager = FileManager.default
+    try? manager.removeItem(at: root)
+
+    let files: [(String, String)] = [
+        ("alpha", "report.pdf"),
+        ("alpha", "report.txt"),
+        ("beta", "alpha-note.md"),
+        ("beta", "MyReport.PDF"),
+        ("gamma/deep", "alpha_helpers.swift"),
+        ("gamma", "empty.txt"),
+        ("gamma/deep", "report.pdf"),
+    ]
+    for (directory, name) in files {
+        let dir = root.appendingPathComponent(directory, isDirectory: true)
+        try? manager.createDirectory(at: dir, withIntermediateDirectories: true)
+        manager.createFile(atPath: dir.appendingPathComponent(name).path, contents: Data("x".utf8))
+    }
+
+    // 1) 扫盘
+    let index = SearchIndex()
+    let options = SearchScanOptions(roots: [root])
+    let scanned = SearchScanner.scan(options, into: index)
+    check(scanned == 11, "扫到 11 条（7 文件 + 4 目录），实际 \(scanned)")
+    check(index.recordCount == 11, "索引记录数 11，实际 \(index.recordCount)")
+    check(index.nameCount < index.recordCount, "名字池去重生效：唯一名字 \(index.nameCount) < 记录 \(index.recordCount)")
+
+    // 2) 搜索基本功能
+    var hits = index.search("report", limit: 20)
+    check(hits.contains { $0.name == "report.pdf" }, "子串搜索命中 report.pdf")
+    check(hits.first?.name == "report.pdf", "完全同名排第一，实际 \(hits.first?.name ?? "-")")
+    check(index.search("REPORT", limit: 20).count == hits.count, "大小写不敏感")
+
+    let pdf = index.search("ext:pdf", limit: 20)
+    check(pdf.count == 3, "ext:pdf 命中 3 个，实际 \(pdf.count)")
+    check(index.search("type:code", limit: 20).contains { $0.name == "alpha_helpers.swift" }, "type:code 命中 .swift")
+    let directories = index.search("alpha/", limit: 20)
+    check(directories.count == 1 && directories[0].isDirectory, "结尾斜杠只出目录，实际 \(directories.map(\.name))")
+    let excluded = index.search("!report", limit: 20)
+    check(!excluded.contains { $0.name.lowercased().contains("report") }, "排除词 !report 生效")
+    let scoped = index.search("in:beta", limit: 20)
+    check(!scoped.isEmpty && scoped.allSatisfy { $0.path.lowercased().contains("/beta/") }, "in:beta 限定目录，实际 \(scoped.count) 条")
+
+    // 3) 签名预筛不漏（对每个名字取随机子串，命中就必须通过签名）
+    var leaks = 0
+    var checked = 0
+    for name in index.names.strings {
+        let scalars = Array(name)
+        guard scalars.count >= 3 else { continue }
+        for _ in 0..<6 {
+            let start = Int.random(in: 0..<(scalars.count - 1))
+            let length = Int.random(in: 1...(scalars.count - start))
+            let piece = String(scalars[start..<(start + length)]).lowercased()
+            checked += 1
+            if name.lowercased().contains(piece) {
+                let signature = NameSignature(folded: name.lowercased())
+                if !signature.isSuperset(of: NameSignature(folded: piece)) { leaks += 1 }
+            }
+        }
+    }
+    check(leaks == 0, "签名预筛无漏判（试了 \(checked) 个子串）")
+
+    // 4) 缓存往返
+    let cacheURL = root.appendingPathComponent("index.bin")
+    do {
+        try SearchIndexCache.save(index, to: cacheURL)
+        let loaded = SearchIndexCache.load(from: cacheURL)
+        check(loaded != nil, "缓存能读回来")
+        check(loaded?.recordCount == index.recordCount, "缓存记录数一致")
+        let again = loaded?.search("report", limit: 20) ?? []
+        check(again.map(\.path) == hits.map(\.path), "缓存读回后搜索结果一致")
+    } catch {
+        check(false, "缓存写入失败：\(error)")
+    }
+
+    // 5) 增量刷新
+    let store = SearchStore()
+    store.install(index)
+    let added = root.appendingPathComponent("gamma/fresh-find-me.txt")
+    manager.createFile(atPath: added.path, contents: Data("y".utf8))
+    _ = store.apply([added.path])
+    check(store.search("fresh-find-me", limit: 10).count == 1, "新增文件被增量收录")
+
+    try? manager.removeItem(at: added)
+    _ = store.apply([added.path])
+    check(store.search("fresh-find-me", limit: 10).isEmpty, "删除文件被增量剔除")
+
+    // 5b) 增量必须守全量扫描的排除规则和隐藏文件规则
+    let hidden = root.appendingPathComponent("gamma/.hidden-probe.txt")
+    manager.createFile(atPath: hidden.path, contents: Data("z".utf8))
+    _ = store.apply([hidden.path], skipHidden: true)
+    check(store.search("hidden-probe", limit: 10).isEmpty, "隐藏文件被增量跳过")
+    try? manager.removeItem(at: hidden)
+
+    let libraryFile = root.appendingPathComponent("Library/should-not-index.txt")
+    try? manager.createDirectory(at: libraryFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    manager.createFile(atPath: libraryFile.path, contents: Data("x".utf8))
+    _ = store.apply([libraryFile.path], excluded: [root.appendingPathComponent("Library").path])
+    check(store.search("should-not-index", limit: 10).isEmpty, "被排除目录的变更不入索引")
+    try? manager.removeItem(at: root.appendingPathComponent("Library"))
+
+    // 5c) 删除后统计要跟着掉（否则界面上文件数永远只增不减）
+    let before = store.stats.records
+    let doomed = root.appendingPathComponent("gamma/doomed-probe.txt")
+    manager.createFile(atPath: doomed.path, contents: Data("d".utf8))
+    _ = store.apply([doomed.path])
+    let afterAdd = store.stats.records
+    try? manager.removeItem(at: doomed)
+    _ = store.apply([doomed.path])
+    check(afterAdd == before + 1 && store.stats.records == before,
+          "增量增删后统计一致（\(before) → \(afterAdd) → \(store.stats.records)）")
+
+    // 5d) 重命名目录：里面原有的文件不能丢（旧实现只补目录条目，子树全丢）
+    let fromDirectory = root.appendingPathComponent("gamma", isDirectory: true)
+    let toDirectory = root.appendingPathComponent("gamma-renamed", isDirectory: true)
+    try? manager.moveItem(at: fromDirectory, to: toDirectory)
+    _ = store.apply([fromDirectory.path, toDirectory.path], skipHidden: true)
+    let renamedHits = store.search("alpha_helpers", limit: 10)
+    check(renamedHits.contains { $0.path.contains("gamma-renamed") },
+          "重命名目录后子树文件仍在索引中（当前 \(renamedHits.count) 条）")
+    check(!renamedHits.contains { $0.path.contains("/gamma/") }, "旧路径记录已清理")
+
+    // 5e) 分批应用：一次几百个目录不该退化成整体重建
+    let manyPaths = (0..<120).map { root.appendingPathComponent("bulk/file-\($0).txt").path }
+    let bulkResult = store.applyBatched(manyPaths, excluded: [], skipHidden: true)
+    check(bulkResult >= 0, "大批量变更走增量而非重建（返回 \(bulkResult)）")
+
+    // 6) 浮窗渲染
+    let suite = UserDefaults(suiteName: "com.mymy.macq.probe")!
+    let tool = MagicSearch(settings: ToolSettings(tool: "magicSearchProbe", schema: 1, defaults: suite))
+    let state = SearchPaletteState()
+    state.query = "report"
+    state.results = index.search("report", limit: 20)
+    state.elapsed = 0.4
+
+    let palette = host(SearchPaletteView(state: state, search: tool,
+                                         onQueryChange: { _ in }, onActivate: { _ in },
+                                         onReveal: { _ in }, onCopyPath: { _ in }),
+                       width: 760, height: 520)
+    let texts = ocr(render(palette)!, "搜索浮窗").joined(separator: " ")
+    check(texts.contains("report"), "结果列表渲染出文件名")
+    check(texts.contains("结果"), "底栏显示结果数量")
+
+    // 7) 保留的旧结果里，文件可能已经被删掉
+    let window = SearchPaletteWindow(search: tool)
+    window.activate(SearchHit(path: root.appendingPathComponent("gone.txt").path,
+                              name: "gone.txt", isDirectory: false,
+                              size: 0, modified: nil, tier: 0), reveal: false)
+    check(window.state.toast != nil, "打开已不存在的文件时给出提示")
+
+    try? manager.removeItem(at: root)
+}

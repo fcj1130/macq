@@ -41,6 +41,8 @@ struct MagicPasswordView: View {
     /// 有未保存修改时想做的动作，等弹框选完再执行
     @State private var pendingExit: (() -> Void)?
     @State private var showUnsavedAlert = false
+    /// 复制 / 无目标退化复制时的短暂操作反馈
+    @State private var actionNotice: String?
 
     private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
 
@@ -79,13 +81,17 @@ struct MagicPasswordView: View {
         .alert(tr("删除分组"), isPresented: $confirmDeleteGroup) {
             Button(tr("取消"), role: .cancel) {}
             Button(tr("删除"), role: .destructive) {
-                if let selectedGroup, selectedGroup != tool.store.defaultGroupID {
-                    tool.store.deleteGroup(selectedGroup)
+                if let deleted = selectedGroup, deleted != tool.store.defaultGroupID {
+                    tool.store.deleteGroup(deleted)
                     self.selectedGroup = nil
+                    if draft?.groupID == deleted {
+                        draft?.groupID = tool.store.defaultGroupID
+                        refreshUnsaved()
+                    }
                 }
             }
         } message: {
-            Text(tr("分组下的记录不会删除，会并到上一级分组。"))
+            Text(tr("分组下的记录不会删除，会并入默认分组。"))
         }
         .alert(tr("生成随机密码"), isPresented: Binding(
             get: { !pendingSecret.isEmpty },
@@ -128,14 +134,30 @@ struct MagicPasswordView: View {
         .onChange(of: draft) { _, _ in refreshUnsaved() }
         .onChange(of: tagsText) { _, new in
             guard var current = draft else { return }
-            let tags = new.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let tags = new
+                .split(whereSeparator: { $0 == "," || $0 == "，" })
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
             guard current.tags != tags else { return }
             current.tags = tags
             draft = current
         }
         .onChange(of: tool.store.isUnlocked) { _, unlocked in
-            // 解锁后不自动选中任何记录：列表归列表，点哪条才展开详情
-            if unlocked { clearSelection() }
+            // 解锁后不自动选中记录；锁定时彻底清空 UI 里的草稿、搜索词与未完弹框。
+            clearSelection()
+            if !unlocked {
+                pendingSecret = ""
+                search = ""
+                reveal = false
+                masterA = ""
+                masterB = ""
+                masterOld = ""
+                confirmDeleteEntry = false
+                confirmDeleteGroup = false
+                showUnsavedAlert = false
+                pendingExit = nil
+                actionNotice = nil
+            }
         }
     }
 
@@ -156,15 +178,21 @@ struct MagicPasswordView: View {
             unsaved = false
             return
         }
-        unsaved = stored != draft
+        unsaved = !stored.hasSameEditableContent(as: draft)
     }
 
     private func saveDraft() {
         guard let draft else { return }
         tool.store.update(draft)
         tool.store.saveNow()
-        // 回读库里的值：update 会补 updatedAt、规范化标签，不回读的话按钮会一直亮着
-        self.draft = tool.store.entry(draft.id)
+        // 回读库里的值：update 会补 updatedAt、规范化标签，同时回刷 tagsText 保持显示一致
+        if let saved = tool.store.entry(draft.id) {
+            self.draft = saved
+            self.tagsText = saved.tags.joined(separator: ", ")
+        } else {
+            self.draft = nil
+            self.tagsText = ""
+        }
         refreshUnsaved()
     }
 
@@ -213,6 +241,13 @@ struct MagicPasswordView: View {
             .frame(width: 260)
 
             Spacer()
+
+            if let actionNotice {
+                Text(actionNotice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
 
             if tool.store.isUnlocked {
                 Label(tr("已解锁"), systemImage: "lock.open")
@@ -316,7 +351,7 @@ struct MagicPasswordView: View {
                 Button(tr("解锁")) { unlock() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(masterA.isEmpty)
-                if tool.biometricAvailable && VaultKeychain.hasKey {
+                if tool.biometricEnabled && tool.biometricAvailable && VaultKeychain.hasKey {
                     Button {
                         Task {
                             if !(await tool.unlockWithBiometrics()) {
@@ -579,13 +614,17 @@ struct MagicPasswordView: View {
             }
         }
         .contextMenu {
-            Button(tr("输入到前台 app")) { tool.choose(entry) }
-            Button(tr("复制密码")) { copy(entry.secret) }
-            Button(tr("复制用户名")) { copy(entry.username) }
+            Button(tr("输入到前台 app")) {
+                if !tool.choose(entry) {
+                    showNotice(tr("当前无目标窗口，已复制密码"))
+                }
+            }
+            Button(tr("复制密码")) { copySecret(entry.secret) }
+            Button(tr("复制用户名")) { copyPlain(entry.username) }
             Divider()
             Button(tr("克隆这条记录")) {
-                guard let newID = tool.store.cloneEntry(entry.id) else { return }
                 confirmDiscard {
+                    guard let newID = tool.store.cloneEntry(entry.id) else { return }
                     selection = newID
                     loadDraft()
                 }
@@ -593,12 +632,35 @@ struct MagicPasswordView: View {
         }
     }
 
-    private func copy(_ text: String) {
+    /// 「3 分钟前」这种相对时间；没用过就显示「还没用过」
+    private func relativeUsed(_ date: Date?) -> String {
+        guard let date else { return tr("还没自动输入过") }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = .current
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+
+    private func copyPlain(_ text: String) {
         guard !text.isEmpty else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         tool.noteActivity()
+        showNotice(tr("已复制 ✓"))
+    }
+
+    private func copySecret(_ text: String) {
+        guard !text.isEmpty else { return }
+        tool.copySecret(text)
+        showNotice(tr("已复制密码 ✓"))
+    }
+
+    private func showNotice(_ text: String) {
+        actionNotice = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if actionNotice == text { actionNotice = nil }
+        }
     }
 
     // MARK: - 详情列
@@ -612,8 +674,21 @@ struct MagicPasswordView: View {
                         Text(entry.title.isEmpty ? tr("未命名") : entry.title)
                             .font(.system(size: 14, weight: .semibold))
                         Spacer()
+                    }
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                        Text(relativeUsed(tool.store.entry(entry.id)?.lastUsedAt ?? entry.lastUsedAt))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    HStack {
                         Button {
-                            tool.choose(entry)
+                            if !tool.choose(entry) {
+                                showNotice(tr("当前无目标窗口，已复制密码"))
+                            }
                         } label: {
                             Label(tr("输入"), systemImage: "keyboard")
                         }
@@ -648,7 +723,7 @@ struct MagicPasswordView: View {
                     field(tr("用户名")) {
                         HStack(spacing: 6) {
                             TextField(tr("用户名"), text: binding(\.username, or: ""))
-                            Button { copy(entry.username) } label: { Image(systemName: "doc.on.doc") }
+                            Button { copyPlain(entry.username) } label: { Image(systemName: "doc.on.doc") }
                                 .buttonStyle(.borderless)
                         }
                     }
@@ -674,7 +749,7 @@ struct MagicPasswordView: View {
                             }
                             .buttonStyle(.borderless)
                             .help(tr("生成随机密码"))
-                            Button { copy(entry.secret) } label: { Image(systemName: "doc.on.doc") }
+                            Button { copySecret(entry.secret) } label: { Image(systemName: "doc.on.doc") }
                                 .buttonStyle(.borderless)
                         }
                     }
@@ -1016,6 +1091,7 @@ struct MagicPasswordView: View {
                     sheetError = nil
                     sheet = .change
                 }
+                .disabled(!tool.store.hasVault)
                 HStack {
                     Text(tr("密码库文件"))
                     Spacer()
@@ -1028,6 +1104,7 @@ struct MagicPasswordView: View {
                         NSWorkspace.shared.activateFileViewerSelecting([tool.store.vaultURL])
                     }
                     .controlSize(.small)
+                    .disabled(!tool.store.hasVault)
                 }
                 if !tool.biometricAvailable {
                     Text(tr("这台机器没有可用的 Touch ID（外接键盘或无指纹传感器）。"))

@@ -97,8 +97,9 @@ final class MagicClipboard: ToggleableTool, PermissionReporting {
         }
         hotKey.onFire = { [weak self] in self?.fire() }
         doubleTap.onFire = { [weak self] in self?.fire() }
+        // queue: nil 保证退出前同步刷盘，不丢失最后 500ms 内的历史记录
         terminateObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.store.flush() }
         }
@@ -149,7 +150,7 @@ final class MagicClipboard: ToggleableTool, PermissionReporting {
         }
     }
 
-    /// 录制中不要弹窗（用户正在按修饰键）
+    /// 录制中不要弹窗（用户正在按修饰键）；浮层已打开时再按一次直接收起。
     private func fire() {
         guard enabled else {
             // 走到这里说明有陈旧的注册没被清掉（关闭开关后仍能唤起），打出来便于定位
@@ -157,6 +158,10 @@ final class MagicClipboard: ToggleableTool, PermissionReporting {
             return
         }
         guard !recorder.isRecording else { return }
+        if isPickerVisible {
+            hidePicker()
+            return
+        }
         showPicker()
     }
 
@@ -196,8 +201,9 @@ final class MagicClipboard: ToggleableTool, PermissionReporting {
     /// 保留期到期不一定伴随新复制，定期扫一次
     private func startSweep() {
         sweepTimer?.invalidate()
-        sweepTimer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [self] _ in
+        sweepTimer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
+                guard let self else { return }
                 self.store.enforce(maxBytes: self.maxBytes, retention: self.retention)
             }
         }
@@ -239,13 +245,17 @@ final class MagicClipboard: ToggleableTool, PermissionReporting {
         Self.postPaste(whenFrontmost: target, attempts: 12)
     }
 
-    /// 合成 ⌘V。目标 app 还没拿回焦点就等一拍重试（最多 ~600ms），
-    /// 投完就结束，避免按键打到我们自己的窗口上
+    /// 合成 ⌘V。有明确目标 app 且还没拿回焦点就等一拍重试（最多 ~600ms）；
+    /// 超时仍未切回目标则放弃投递，避免把内容误粘到别的窗口。
     private static let pasteLogger = Logger(subsystem: "com.mymy.macq", category: "clipboard")
     private static func postPaste(whenFrontmost target: pid_t?, attempts: Int) {
         let own = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if let target, target != own, front != target, attempts > 0 {
+        if let target, target != own, front != target {
+            guard attempts > 0 else {
+                Self.pasteLogger.error("目标 pid \(target, privacy: .public) 超时未回到前台（当前 \(front ?? 0, privacy: .public)），已放弃投递 ⌘V")
+                return
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 postPaste(whenFrontmost: target, attempts: attempts - 1)
             }

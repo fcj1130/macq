@@ -44,6 +44,7 @@ final class ScreenshotTool: ToggleableTool {
     private let hotKey = GlobalHotKey()
     private let doubleTap = ModifierDoubleTapMonitor()
     private let picker = ScreenshotPicker()
+    private var pendingCapture = false
     private let logger = Logger(subsystem: "com.mymy.macq", category: "screenshot")
 
     init(settings: ToolSettings? = nil) {
@@ -105,9 +106,21 @@ final class ScreenshotTool: ToggleableTool {
         else { capture() }
     }
 
-    func capture() {
+    func capture(hideMainWindow: Bool = false) {
         refreshPermission()
+        guard enabled, !picker.isActive, !pendingCapture else { return }
         logger.info("开始截图（\(self.trigger.display, privacy: .public)）")
+        if hideMainWindow, AppShell.shared.mainWindow?.isVisible == true {
+            pendingCapture = true
+            AppShell.shared.mainWindow?.orderOut(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                guard let self else { return }
+                self.pendingCapture = false
+                guard self.enabled, !self.picker.isActive else { return }
+                self.picker.start(restoreMainOnExit: true)
+            }
+            return
+        }
         picker.start()
     }
 

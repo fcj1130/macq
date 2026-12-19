@@ -1,5 +1,4 @@
 import AppKit
-import AppKit
 import QuickLookThumbnailing
 import SwiftUI
 
@@ -11,7 +10,6 @@ struct ClipboardPickerView: View {
 
     private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
 
-    @State private var confirmingClear = false
     @FocusState private var searchFocused: Bool
 
     /// initialQuery 只为探针准备（离屏渲染时无法往搜索框打字）
@@ -31,7 +29,7 @@ struct ClipboardPickerView: View {
             footer
         }
         .frame(minWidth: 420, minHeight: 320)
-        .clearHistoryConfirmation(isPresented: $confirmingClear, count: tool.store.items.count) { tool.clear() }
+        .clearHistoryConfirmation(isPresented: $state.isConfirmingClear, count: tool.store.items.count, languageRaw: languageRaw) { tool.clear() }
     }
 
     // MARK: - 顶部
@@ -72,7 +70,7 @@ struct ClipboardPickerView: View {
     // MARK: - 列表
 
     private var visibleItems: [ClipItem] {
-        tool.store.query(kind: state.kind, text: state.query, limit: state.limit)
+        state.visibleItems(in: tool.store)
     }
 
     private var list: some View {
@@ -129,7 +127,7 @@ struct ClipboardPickerView: View {
             }
             Spacer()
             Text(tr("↑↓ 选择 · ⏎ 粘贴 · esc 关闭"))
-            Button(tr("清空历史")) { confirmingClear = true }
+            Button(tr("清空历史")) { state.isConfirmingClear = true }
                 .disabled(tool.store.items.isEmpty)
             Button(tr("关闭")) { tool.hidePicker() }
                 .keyboardShortcut(.cancelAction)
@@ -158,7 +156,6 @@ private struct ClipRow: View {
     let isSelected: Bool
 
     @State private var hovering = false
-    @State private var thumbnail: NSImage?
 
     private static let relative: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -190,13 +187,10 @@ private struct ClipRow: View {
         HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 6).fill(.quaternary)
-                if let thumbnail {
-                    Image(nsImage: thumbnail)
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                } else {
+                if item.kind == .text {
                     Image(systemName: item.kind.icon).foregroundStyle(.secondary)
+                } else {
+                    ClipThumbnail(item: item, store: tool.store)
                 }
             }
             .frame(width: 38, height: 38)
@@ -227,8 +221,28 @@ private struct ClipRow: View {
             Button(AppLanguage.localized("复用")) { tool.reuse(item) }
             Button(AppLanguage.localized("删除"), role: .destructive) { tool.delete(item) }
         }
+    }
+}
+
+/// 仅非文本条目（图片/视频/文件）才挂载异步缩略图加载任务，避免纯文本行无谓创建取消 Task。
+private struct ClipThumbnail: View {
+    let item: ClipItem
+    let store: ClipboardStore
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        Group {
+            if let thumbnail {
+                Image(nsImage: thumbnail)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            } else {
+                Image(systemName: item.kind.icon).foregroundStyle(.secondary)
+            }
+        }
         .task(id: item.id) {
-            thumbnail = await ThumbnailLoader.shared.image(for: item, store: tool.store)
+            thumbnail = await ThumbnailLoader.shared.image(for: item, store: store)
         }
     }
 }

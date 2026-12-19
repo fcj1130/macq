@@ -12,7 +12,7 @@ struct ScreenshotView: View {
             Section {
                 Toggle(tr("启用截图工具"), isOn: $tool.enabled)
             } footer: {
-                Text(String(format: tr("全局快捷键 %@ 进入选区：单击窗口或拖出选区即钉框（此时尚未截屏，可拖动平移、手柄缩放）。工具条默认不选工具；选工具后才截屏标注。双击或复制即出图。"), tool.trigger.display))
+                Text(String(format: tr("全局快捷键 %@ 唤起瞬间冻结屏幕（可截下拉菜单与悬停画面）：单击窗口或拖拽钉框，可平移、手柄缩放。选区内双击复制，右键取消选区或退出；点「滚动截图」切回实时桌面滚动拼接。"), tool.trigger.display))
             }
 
             Section {
@@ -54,6 +54,16 @@ struct ScreenshotView: View {
                         Button(tr("打开「屏幕录制」设置")) { tool.openScreenRecordingSettings() }
                     }
                 }
+                if !tool.trusted {
+                    Label(tr("滚动截图需要「辅助功能」权限以模拟页面滚动。"), systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button(tr("打开「辅助功能」设置")) { tool.openAccessibilitySettings() }
+                        Button(tr("重新检测")) { tool.refreshPermission() }
+                    }
+                }
             } header: {
                 Text(tr("屏幕录制"))
             }
@@ -63,7 +73,7 @@ struct ScreenshotView: View {
             }
 
             Section {
-                Button(tr("开始截图")) { tool.capture() }
+                Button(tr("开始截图")) { tool.capture(hideMainWindow: true) }
                     .disabled(!tool.enabled)
             }
         }

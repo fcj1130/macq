@@ -313,6 +313,140 @@ func runProbe() {
     )
     expect(pidHit == 7, "命中跳过本进程后的窗口 pid")
 
+    // skipPID 过滤自身窗口
+    let withSelfPID: [[String: Any]] = [
+        [kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1, kCGWindowOwnerPID as String: 777,
+         kCGWindowNumber as String: 21, kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 200, "Height": 200]],
+        [kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1, kCGWindowOwnerPID as String: 888,
+         kCGWindowNumber as String: 22, kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 200, "Height": 200]],
+    ]
+    expect(ScreenshotCore.windows(from: withSelfPID, mainHeight: 500, skipPID: 777).map(\.id) == [22], "windows(skipPID:) 过滤自身窗口")
+
+    // 矮选区滚步：不再死锁 64pt 导致一步跨过半屏
+    let tinyStep = ScreenshotCore.scrollStep(selectionHeight: 100)
+    expect(tinyStep >= 24 && tinyStep < 50, "矮选区滚动步长按比例收窄", "step=\(tinyStep)")
+
+    // 固定底栏避让：底部 40 行不变，上方内容滚 50 行，仍能正确拼接且不重复底栏
+    func stickyFooterImage(width: Int, height: Int, offset: Int, footerH: Int) -> NSImage {
+        let space = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        for y in 0..<height {
+            let rowFromTop = height - 1 - y
+            if rowFromTop >= height - footerH {
+                // 固定绿色底栏
+                ctx.setFillColor(red: 0.1, green: 0.7, blue: 0.2, alpha: 1)
+            } else {
+                let page = offset + rowFromTop
+                let r = CGFloat((page * 3) % 256) / 255
+                let b = CGFloat((page * 7) % 256) / 255
+                ctx.setFillColor(red: r, green: 0.15, blue: b, alpha: 1)
+            }
+            ctx.fill(CGRect(x: 0, y: y, width: width, height: 1))
+        }
+        return NSImage(cgImage: ctx.makeImage()!, size: NSSize(width: width, height: height))
+    }
+    let sfA = stickyFooterImage(width: 80, height: 260, offset: 0, footerH: 40)
+    let sfB = stickyFooterImage(width: 80, height: 260, offset: 50, footerH: 40)
+    let sfRes = ScreenshotCore.stitchVertical(base: sfA, next: sfB, expectedAdded: 50)
+    expect(!sfRes.identical && abs(Int(sfRes.image.size.height) - 310) <= 2,
+           "固定底栏页面自动避让底栏并正确拼接", "h=\(Int(sfRes.image.size.height)) identical=\(sfRes.identical)")
+
+    // 16384px 溢出：overflow = true 且 identical = false（不再被 identical 拦截成死代码）
+    let tallBase = rampImage(width: 20, height: 16360, offset: 0)
+    let tallNext = rampImage(width: 20, height: 100, offset: 16300)
+    let ov = ScreenshotCore.stitchVertical(base: tallBase, next: tallNext, expectedAdded: 40)
+    expect(ov.overflow && !ov.identical, "超过 16384px 返回 overflow=true 且 identical=false", "overflow=\(ov.overflow) identical=\(ov.identical)")
+
+    // 冻结屏幕裁剪（单屏 + 跨双屏）
+    func solidCG(width: Int, height: Int, r: CGFloat, g: CGFloat, b: CGFloat) -> CGImage {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let c = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                          space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        c.setFillColor(red: r, green: g, blue: b, alpha: 1)
+        c.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return c.makeImage()!
+    }
+    let leftScreen = ScreenshotCore.FrozenScreen(frame: CGRect(x: 0, y: 0, width: 100, height: 100),
+                                                 image: solidCG(width: 200, height: 200, r: 1, g: 0, b: 0))
+    let rightScreen = ScreenshotCore.FrozenScreen(frame: CGRect(x: 100, y: 0, width: 100, height: 100),
+                                                  image: solidCG(width: 200, height: 200, r: 0, g: 0, b: 1))
+    let crossImg = ScreenshotCore.cropFrozen(selection: CGRect(x: 50, y: 20, width: 100, height: 60),
+                                             screens: [leftScreen, rightScreen])
+    var crossRect = CGRect(origin: .zero, size: crossImg?.size ?? .zero)
+    if let ccg = crossImg?.cgImage(forProposedRect: &crossRect, context: nil, hints: nil) {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let buf = CGContext(data: nil, width: ccg.width, height: ccg.height, bitsPerComponent: 8,
+                            bytesPerRow: ccg.width * 4, space: cs,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        buf.draw(ccg, in: CGRect(x: 0, y: 0, width: ccg.width, height: ccg.height))
+        let p = buf.data!.assumingMemoryBound(to: UInt8.self)
+        let row = (ccg.height / 2) * ccg.width * 4
+        let leftPx = row + (ccg.width / 4) * 4
+        let rightPx = row + (ccg.width * 3 / 4) * 4
+        expect(p[leftPx] > 200 && p[leftPx + 2] < 40 && p[rightPx + 2] > 200 && p[rightPx] < 40,
+               "跨双屏冻结裁剪左红右蓝无缝合成", "size=\(ccg.width)x\(ccg.height)")
+    } else {
+        expect(false, "跨双屏冻结裁剪成功")
+    }
+
+    // Retina 2x 导出线宽验证：stroke=4 在 2x 导出图上应占 ~8px 红色行，不能细成 4px
+    let white2x = solidCG(width: 400, height: 300, r: 1, g: 1, b: 1)
+    let retinaCanvas = ShotCanvas(image: NSImage(cgImage: white2x, size: NSSize(width: 200, height: 150)))
+    retinaCanvas.frame = NSRect(x: 0, y: 0, width: 200, height: 150)
+    retinaCanvas.ink = ScreenshotCore.MarkInk(color: .red, stroke: 4, fontSize: 18)
+    retinaCanvas.tool = .rect
+    // 先测微点击过滤（起点=终点不入 marks）
+    retinaCanvas.probeDrag(from: NSPoint(x: 20, y: 20), to: NSPoint(x: 20, y: 20))
+    retinaCanvas.tool = .arrow
+    retinaCanvas.probeDrag(from: NSPoint(x: 30, y: 30), to: NSPoint(x: 31, y: 31))
+    expect(retinaCanvas.probeMarksCount() == 0, "微点击不产生垃圾矩形/零长箭头", "count=\(retinaCanvas.probeMarksCount())")
+
+    retinaCanvas.tool = .rect
+    retinaCanvas.probeDrag(from: NSPoint(x: 20, y: 20), to: NSPoint(x: 180, y: 120))
+    let exported = retinaCanvas.probeRender()
+    var expRect = CGRect(origin: .zero, size: exported.size)
+    if let ecg = exported.cgImage(forProposedRect: &expRect, context: nil, hints: nil) {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let buf = CGContext(data: nil, width: ecg.width, height: ecg.height, bitsPerComponent: 8,
+                            bytesPerRow: ecg.width * 4, space: cs,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        buf.draw(ecg, in: CGRect(x: 0, y: 0, width: ecg.width, height: ecg.height))
+        let p = buf.data!.assumingMemoryBound(to: UInt8.self)
+        // 沿 x=200 (居中) 垂直扫描整列，统计红色像素行数（上下两条边合计应约 16px，每条 ~8px）
+        var redCount = 0
+        for y in 0..<ecg.height {
+            let idx = (y * ecg.width + 200) * 4
+            if p[idx] > 200 && p[idx + 1] < 120 && p[idx + 2] < 120 { redCount += 1 }
+        }
+        expect(redCount >= 14 && redCount <= 18, "Retina 2x 导出矩形线宽按倍率放大（两条边共约 16px）", "redPx=\(redCount)")
+    } else {
+        expect(false, "Retina 导出图可用")
+    }
+
+    // 手动拖动工具条后展开样式行，左上角位置保持不跳回
+    let pinnedBar = ScreenshotCore.pinnedToolbarFrame(
+        current: CGRect(x: 600, y: 400, width: 512, height: 44),
+        newSize: CGSize(width: 512, height: 80),
+        screen: CGRect(x: 0, y: 0, width: 1440, height: 900)
+    )
+    expect(pinnedBar.minX == 600 && pinnedBar.maxY == 444 && pinnedBar.height == 80,
+           "手动拖动后的工具条展开时锚定左上角不弹回", "\(pinnedBar)")
+
+    // 代码移动工具条绝不能误触发 onUserDrag（防 NotificationCenter queue: .main 异步陷阱）
+    let testPicker = ScreenshotPicker()
+    let testBar = ShotBarPanel(picker: testPicker)
+    var userDragged = false
+    testBar.onUserDrag = { userDragged = true }
+    testBar.setFrameProgrammatically(NSRect(x: 120, y: 120, width: 512, height: 44))
+    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    expect(!userDragged, "代码排版工具条不误触发手动拖动标记")
+    testBar.setFrame(NSRect(x: 200, y: 200, width: 512, height: 44), display: false)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    expect(userDragged, "非代码移动工具条正确触发手动拖动标记")
+    testBar.orderOut(nil)
+
     let tmp = FileManager.default.temporaryDirectory
         .appendingPathComponent("macq-probe-screenshot-\(getpid())", isDirectory: true)
     try? FileManager.default.removeItem(at: tmp)

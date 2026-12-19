@@ -55,8 +55,8 @@ final class ScrollTap: @unchecked Sendable {
         var invertHorizontal = false
     }
 
-    /// 自己合成的事件打上标记，避免被本 tap 再次处理形成死循环
-    private static let marker: Int64 = 0x6D61_6371
+    /// 自己合成的事件打上标记，避免被本 tap 再次处理形成死循环（滚动截图也共用此标记以避开倍速改写）
+    static let marker: Int64 = 0x6D61_6371
 
     /// 合成事件专用的私有事件源。
     /// 关键：CGEventSource 默认带一个「本地事件压制间隔」（约 0.25s）——

@@ -1,8 +1,8 @@
 import AppKit
 import os
 
-/// 全屏选区：先钉一个透明框（不截图），工具条默认不选工具，此时可拖/缩放选区；
-/// 选工具或复制/保存时才真正截屏。钉钉同款。
+/// 全屏选区：唤起瞬间冻结屏幕（可截下拉菜单 / Hover / 视频帧），单击窗口或拖拽钉框，
+/// 未选标注工具时可平移/缩放选区；进入滚动截图时自动切回实时桌面穿透。
 @MainActor
 final class ScreenshotPicker {
     var onCancel: (() -> Void)?
@@ -18,10 +18,21 @@ final class ScreenshotPicker {
     private var selection: CGRect?
     private var dragStart: CGPoint?
     private var pinned = false
+    private var barManuallyMoved = false
+    private var frozenScreens: [ScreenshotCore.FrozenScreen] = []
+    private var previousApp: NSRunningApplication?
+    private var mainWasVisible = false
+    private var restoreMainOnExit = false
+    private var isRunningOCR = false
+    private var ocrTask: Task<Void, Never>?
+
     var isScrollMode = false
     var isScrolling = false
-    private var stitched: NSImage?
+    private var stitchedCG: CGImage?
+    private var stitchedPointScale: CGFloat = 1
     private var scrollTask: Task<Void, Never>?
+    private var previewTask: Task<Void, Never>?
+    private var previewGen = 0
     private var globalKeys: Any?
     private let wheelSource: CGEventSource? = {
         let s = CGEventSource(stateID: .privateState)
@@ -36,22 +47,64 @@ final class ScreenshotPicker {
 
     var isActive: Bool { !overlays.isEmpty }
 
-    func start() {
+    private var stitchedImage: NSImage? {
+        guard let cg = stitchedCG else { return nil }
+        return NSImage(
+            cgImage: cg,
+            size: NSSize(width: CGFloat(cg.width) * stitchedPointScale,
+                         height: CGFloat(cg.height) * stitchedPointScale)
+        )
+    }
+
+    func start(restoreMainOnExit: Bool = false) {
         guard overlays.isEmpty else { return }
-        if !CGPreflightScreenCaptureAccess() {
+        self.restoreMainOnExit = restoreMainOnExit
+        previousApp = NSWorkspace.shared.frontmostApplication
+        mainWasVisible = restoreMainOnExit || (AppShell.shared.mainWindow?.isVisible == true)
+
+        let hasScreenAccess = CGPreflightScreenCaptureAccess()
+        if !hasScreenAccess {
             _ = CGRequestScreenCaptureAccess()
         }
-        wins = ScreenshotCore.liveWindows()
+
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let rawWins = ScreenshotCore.liveWindows(skipPID: selfPID)
+        let union = screenUnion
+        wins = rawWins.compactMap { w in
+            let clipped = w.rect.intersection(union)
+            guard !clipped.isNull, clipped.width >= 40, clipped.height >= 40 else { return nil }
+            return ScreenshotCore.Win(id: w.id, rect: clipped)
+        }
+
+        // 先于激活和遮罩铺设拍下每块屏的冻结画面，保留前台 App 的瞬态菜单 / Hover / 视频帧。
+        frozenScreens = NSScreen.screens.compactMap { screen in
+            guard let cg = ScreenshotCore.captureScreen(screen.frame) else { return nil }
+            return ScreenshotCore.FrozenScreen(frame: screen.frame, image: cg)
+        }
+
         for screen in NSScreen.screens {
             let w = ShotOverlayWindow(screen: screen, picker: self)
             overlays.append(w)
             w.orderFrontRegardless()
         }
-        overlays.first?.makeKey()
+
+        // 接管键盘焦点，确保后台唤起后 Esc / Enter / ⌘Z / 文字输入都归截图窗口，不漏给底层 App。
+        NSApp.activate(ignoringOtherApps: true)
+        if !mainWasVisible {
+            AppShell.shared.mainWindow?.orderOut(nil)
+        }
+        focusActiveOverlay()
+
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             self?.handleKey(event) == true ? nil : event
         }
-        log.info("进入截图选区")
+        if !hasScreenAccess {
+            showToast(
+                AppLanguage.localized("缺少屏幕录制权限，请到系统设置 › 隐私与安全性 › 屏幕录制勾选 MacQ 后重试"),
+                seconds: 3.5
+            )
+        }
+        log.info("进入截图选区（冻结屏数=\(self.frozenScreens.count)）")
     }
 
     func cancel() {
@@ -61,7 +114,9 @@ final class ScreenshotPicker {
 
     func pickTool(_ t: ShotCanvas.Tool) {
         if isScrollMode { exitScrollMode() }
+        if t != .text { canvas?.commitText() }
         ensureCanvas()
+        guard canvas != nil else { return }
         canvas?.ink = ScreenshotTool.shared.ink
         canvas?.tool = t
         (bar?.contentView as? ShotToolbar)?.refresh()
@@ -82,26 +137,52 @@ final class ScreenshotPicker {
     func copyShot() {
         if isScrollMode {
             stopScroll()
-            guard let img = stitched ?? grabCurrent() else { cancel(); return }
+            guard let img = stitchedImage ?? grabCurrent() else {
+                showToast(AppLanguage.localized("截图失败，请检查「屏幕录制」权限"), seconds: 2.5)
+                return
+            }
             writePasteboard(img)
             finish()
             return
         }
         if let canvas { canvas.copyImage(); return }
-        guard let img = grabCurrent() else { cancel(); return }
+        guard let img = grabCurrent() else {
+            showToast(AppLanguage.localized("截图失败，请检查「屏幕录制」权限"), seconds: 2.5)
+            return
+        }
         writePasteboard(img)
         finish()
     }
 
     func ocrShot() {
-        let img = canvas?.snapshot() ?? grabCurrent()
-        guard let img else { return }
-        presentOCR(ScreenshotCore.recognizeText(in: img))
+        guard !isRunningOCR, !isScrollMode else { return }
+        guard let img = canvas?.snapshot() ?? grabCurrent() else {
+            showToast(AppLanguage.localized("截图失败，请检查「屏幕录制」权限"), seconds: 2.5)
+            return
+        }
+        var rect = CGRect(origin: .zero, size: img.size)
+        guard let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
+        isRunningOCR = true
+        (bar?.contentView as? ShotToolbar)?.setOCRBusy(true)
+        ocrTask?.cancel()
+        ocrTask = Task { @MainActor [weak self] in
+            let lines = await Task.detached(priority: .userInitiated) {
+                ScreenshotCore.recognizeText(in: cg)
+            }.value
+            guard let self, !Task.isCancelled, self.isActive else { return }
+            self.isRunningOCR = false
+            (self.bar?.contentView as? ShotToolbar)?.setOCRBusy(false)
+            self.presentOCR(lines)
+        }
     }
 
     private func presentOCR(_ lines: [String]) {
         ocrPanel?.orderOut(nil)
         let panel = ShotOCRPanel(lines: lines)
+        panel.onClose = { [weak self] in
+            self?.ocrPanel = nil
+            self?.restoreOverlayFocus()
+        }
         ocrPanel = panel
         let barFrame = bar?.frame ?? .zero
         let screen = overlays.first { $0.frame.intersects(barFrame) }?.frame
@@ -114,32 +195,62 @@ final class ScreenshotPicker {
     func saveShot() {
         if isScrollMode {
             stopScroll()
-            guard let img = stitched ?? grabCurrent() else { cancel(); return }
+            guard let img = stitchedImage ?? grabCurrent() else {
+                showToast(AppLanguage.localized("截图失败，请检查「屏幕录制」权限"), seconds: 2.5)
+                return
+            }
             saveImage(img)
             return
         }
-        if let canvas { canvas.saveImage(); return }
-        guard let img = grabCurrent() else { cancel(); return }
+        if let canvas {
+            saveImage(canvas.snapshot())
+            return
+        }
+        guard let img = grabCurrent() else {
+            showToast(AppLanguage.localized("截图失败，请检查「屏幕录制」权限"), seconds: 2.5)
+            return
+        }
         saveImage(img)
     }
 
     private func saveImage(_ img: NSImage) {
         let wasVisible = AppShell.shared.mainWindow?.isVisible == true
+        let mainAfterFinish = restoreMainOnExit || mainWasVisible
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = AppLanguage.localized("截图.png")
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
-        // 同 ScreenshotEditor.saveImage：不先激活，面板第一次拿不到 key，文件名框没法输入。
+        // accessory 应用需要显式激活，确保保存面板的文件名框拿到键盘焦点。
         NSApp.activate(ignoringOtherApps: true)
         panel.begin { [weak self] ret in
+            guard let self else { return }
             var dismissed = false
-            if ret == .OK, let url = panel.url, let self,
-               let png = ScreenshotCore.pngData(img) {
-                try? png.write(to: url)
-                dismissed = true
-                self.finish()
+            if ret == .OK, let url = panel.url {
+                if let png = ScreenshotCore.pngData(img) {
+                    do {
+                        try png.write(to: url)
+                        dismissed = true
+                        self.finish()
+                    } catch {
+                        self.log.error("保存截图失败：\(error.localizedDescription, privacy: .public)")
+                        self.showToast(
+                            String(format: AppLanguage.localized("保存失败：%@"), error.localizedDescription),
+                            seconds: 2.8
+                        )
+                    }
+                } else {
+                    self.showToast(AppLanguage.localized("生成图片数据失败"), seconds: 2.5)
+                }
             }
-            AppShell.shared.afterSystemPanel(mainWasVisible: wasVisible, overlayStillUp: !dismissed)
+            AppShell.shared.afterSystemPanel(
+                mainWasVisible: dismissed ? mainAfterFinish : wasVisible,
+                overlayStillUp: !dismissed
+            )
+            if !dismissed && self.isActive {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                    self?.restoreOverlayFocus()
+                }
+            }
         }
     }
 
@@ -148,65 +259,131 @@ final class ScreenshotPicker {
         pinned = true
         hover = nil
         dragStart = nil
+        barManuallyMoved = false
         showBar(for: sel)
         redraw()
-        log.info("钉选区 \(Int(sel.width))×\(Int(sel.height))（尚未截屏）")
+        log.info("钉选区 \(Int(sel.width))×\(Int(sel.height))")
     }
 
     private func showBar(for sel: CGRect) {
         if bar == nil {
             let bar = ShotBarPanel(picker: self)
+            bar.onUserDrag = { [weak self] in
+                self?.barManuallyMoved = true
+            }
             self.bar = bar
         }
         relayoutBar(sel)
         bar?.orderFrontRegardless()
     }
 
-    private func relayoutBar(_ sel: CGRect) {
-        let screen = overlays.first { $0.frame.intersects(sel) }?.frame
-            ?? NSScreen.main?.frame ?? .zero
+    private func relayoutBar(_ sel: CGRect, forceAttach: Bool = false) {
+        guard let bar else { return }
+        if forceAttach { barManuallyMoved = false }
         let size = ScreenshotCore.barSize(tool: currentTool, scrollMode: isScrollMode)
-        let frame = ScreenshotCore.toolbarFrame(selection: sel, size: size, screen: screen)
-        bar?.setFrame(frame, display: true)
-        bar?.contentView?.setFrameSize(size)
+        let frame: CGRect
+        if barManuallyMoved {
+            let screen = overlays.first { $0.frame.intersects(bar.frame) }?.frame
+                ?? overlays.first { $0.frame.intersects(sel) }?.frame
+                ?? NSScreen.main?.frame ?? .zero
+            frame = ScreenshotCore.pinnedToolbarFrame(current: bar.frame, newSize: size, screen: screen)
+        } else {
+            let screen = overlays.first { $0.frame.intersects(sel) }?.frame
+                ?? NSScreen.main?.frame ?? .zero
+            frame = ScreenshotCore.toolbarFrame(selection: sel, size: size, screen: screen)
+        }
+        bar.setFrameProgrammatically(frame)
+        bar.contentView?.setFrameSize(size)
     }
 
     private func ensureCanvas() {
         guard canvas == nil else { return }
-        guard let sel = selection, let img = grabCurrent() else { cancel(); return }
-        let host = overlays.first { $0.frame.intersects(sel) } ?? overlays.first
-        guard let host, let content = host.contentView else { cancel(); return }
-        // 选区/窗口坐标可能经过 integral 舍入；画布实际尺寸与截图点尺寸因此不一定完全相等。
-        // 用实际画布尺寸映射标注坐标，避免编辑框与导出截图发生亚像素偏移。
+        guard let sel = selection, let img = grabCurrent() else {
+            showToast(AppLanguage.localized("截图失败，请检查「屏幕录制」权限"), seconds: 2.5)
+            return
+        }
+        let host = bestOverlay(for: sel)
+        guard let host, let content = host.contentView else { return }
         let canvasFrame = host.convertFromScreen(sel)
-        let displayScaleX = img.size.width > 0 ? canvasFrame.width / img.size.width : 1
-        let displayScaleY = img.size.height > 0 ? canvasFrame.height / img.size.height : 1
-        let canvas = ShotCanvas(image: img, scaleX: displayScaleX, scaleY: displayScaleY)
+        let canvas = ShotCanvas(image: img)
         canvas.ink = ScreenshotTool.shared.ink
         canvas.frame = canvasFrame
         canvas.onDone = { [weak self] in self?.finish() }
+        canvas.onSave = { [weak self] in self?.saveShot() }
+        canvas.onRightClick = { [weak self] in self?.rightClick() }
         canvas.onToolChange = { [weak self] in (self?.bar?.contentView as? ShotToolbar)?.refresh() }
         content.addSubview(canvas)
         self.canvas = canvas
-        host.makeKey()
+        host.makeKeyAndOrderFront(nil)
         host.makeFirstResponder(canvas)
-        log.info("截屏 \(Int(sel.width))×\(Int(sel.height))，开始标注")
+        log.info("进入标注 \(Int(sel.width))×\(Int(sel.height))")
         redraw()
+    }
+
+    private func bestOverlay(for sel: CGRect) -> ShotOverlayWindow? {
+        overlays.max { a, b in
+            let ia = a.frame.intersection(sel)
+            let ib = b.frame.intersection(sel)
+            let areaA = ia.isNull ? 0 : ia.width * ia.height
+            let areaB = ib.isNull ? 0 : ib.width * ib.height
+            return areaA < areaB
+        } ?? overlays.first
+    }
+
+    private func focusActiveOverlay() {
+        let mouse = NSEvent.mouseLocation
+        let target: ShotOverlayWindow?
+        if let canvasWin = canvas?.window as? ShotOverlayWindow {
+            target = canvasWin
+        } else if let sel = selection {
+            target = bestOverlay(for: sel)
+        } else {
+            target = overlays.first { $0.frame.contains(mouse) } ?? overlays.first
+        }
+        target?.makeKeyAndOrderFront(nil)
+        if let canvas {
+            target?.makeFirstResponder(canvas)
+        }
+    }
+
+    private func restoreOverlayFocus() {
+        guard isActive, !isScrollMode else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        if !mainWasVisible {
+            AppShell.shared.mainWindow?.orderOut(nil)
+        }
+        focusActiveOverlay()
     }
 
     private func grabCurrent() -> NSImage? {
         guard let sel = selection else { return nil }
-        let host = overlays.first { $0.frame.intersects(sel) } ?? overlays.first
-        let wid = CGWindowID(UInt32(truncatingIfNeeded: host?.windowNumber ?? 0))
-        var img = ScreenshotCore.grab(cocoa: sel, below: wid)
-        // 滚动时不能整屏抓：预览/工具条在遮罩上面，会被拍进去。
-        if img == nil, !isScrolling {
-            overlays.forEach { $0.orderOut(nil) }
-            img = ScreenshotCore.grab(cocoa: sel, below: kCGNullWindowID)
-            overlays.forEach { $0.orderFrontRegardless() }
+        if !isScrollMode, let frozen = ScreenshotCore.cropFrozen(selection: sel, screens: frozenScreens) {
+            return frozen
         }
-        if img == nil { log.error("截图失败（多半是屏幕录制权限）") }
-        return img
+        guard let cg = grabLiveCG() else {
+            log.error("截图失败（多半是屏幕录制权限）")
+            return nil
+        }
+        return NSImage(cgImage: cg, size: sel.size)
+    }
+
+    private func grabLiveCG() -> CGImage? {
+        guard let sel = selection else { return nil }
+        // 多个屏幕的 overlay 处于同一 screenSaver 层级，取相交遮罩中第一个（最底层）可排除其上方所有遮罩。
+        let intersecting = overlays.filter { $0.frame.intersects(sel) }
+        let host = intersecting.first ?? overlays.first
+        let wid = CGWindowID(UInt32(truncatingIfNeeded: host?.windowNumber ?? 0))
+        if let cg = ScreenshotCore.grabCG(cocoa: sel, below: wid) {
+            return cg
+        }
+        // 滚动时不能整屏抓：预览/工具条在遮罩上面，会被拍进去。
+        if !isScrolling {
+            overlays.forEach { $0.orderOut(nil) }
+            let cg = ScreenshotCore.grabCG(cocoa: sel, below: kCGNullWindowID)
+            overlays.forEach { $0.orderFrontRegardless() }
+            return cg
+        }
+        return nil
     }
 
     private func writePasteboard(_ img: NSImage) {
@@ -223,6 +400,20 @@ final class ScreenshotPicker {
     fileprivate var isPinned: Bool { pinned }
     var currentTool: ShotCanvas.Tool? { canvas?.tool }
 
+    fileprivate func frozenImage(for screenFrame: CGRect) -> CGImage? {
+        guard !isScrollMode else { return nil }
+        if let exact = frozenScreens.first(where: { $0.frame == screenFrame }) {
+            return exact.image
+        }
+        return frozenScreens.max { a, b in
+            let ia = a.frame.intersection(screenFrame)
+            let ib = b.frame.intersection(screenFrame)
+            let areaA = ia.isNull ? 0 : ia.width * ia.height
+            let areaB = ib.isNull ? 0 : ib.width * ib.height
+            return areaA < areaB
+        }?.image
+    }
+
     private var screenUnion: CGRect {
         NSScreen.screens.map(\.frame).reduce(.null) { $0.union($1) }
     }
@@ -230,20 +421,55 @@ final class ScreenshotPicker {
     func enterScrollMode() {
         guard pinned else { return }
         if isScrollMode { return }
+        guard SystemPermissions.trusted else {
+            showToast(
+                AppLanguage.localized("滚动截图需要「辅助功能」权限，请在系统设置 › 隐私与安全性 › 辅助功能勾选 MacQ"),
+                seconds: 3.5
+            )
+            return
+        }
         canvas?.removeFromSuperview()
         canvas = nil
+        ocrTask?.cancel()
+        ocrTask = nil
+        isRunningOCR = false
+        (bar?.contentView as? ShotToolbar)?.setOCRBusy(false)
         ocrPanel?.orderOut(nil)
         ocrPanel = nil
         isScrollMode = true
         overlays.forEach { $0.ignoresMouseEvents = true }
         preview?.ignoresMouseEvents = true
-        stitched = grabCurrent()
-        showPreview()
+        redraw()
+        // 切回原前景 App，让目标页面可直接响应滚轮事件；全局监听接管 Esc 与空格。
+        if let prev = previousApp, prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            prev.activate()
+        }
+        installGlobalScrollKeys()
+        if let cg = grabLiveCG(), let sel = selection {
+            stitchedCG = cg
+            stitchedPointScale = cg.width > 0 ? sel.width / CGFloat(cg.width) : 1
+            showPreview()
+        }
         (bar?.contentView as? ShotToolbar)?.refresh()
         if let sel = selection { relayoutBar(sel) }
         log.info("进入滚动截图")
-        // 不自动开始：必须手动点「开始」（或空格），鼠标移入选区才滚动；
-        // 提示常驻在遮罩底部，停止状态一直显示，开始后隐藏。
+    }
+
+    private func installGlobalScrollKeys() {
+        guard globalKeys == nil else { return }
+        globalKeys = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            let code = e.keyCode
+            let hasMod = !e.modifierFlags.intersection([.command, .control, .option]).isEmpty
+            DispatchQueue.main.async {
+                guard let self, self.isScrollMode else { return }
+                if code == 53 && !hasMod { self.cancel() }
+                else if code == 49 && !hasMod { self.toggleScroll() }
+            }
+        }
+    }
+
+    private func removeGlobalScrollKeys() {
+        if let g = globalKeys { NSEvent.removeMonitor(g); globalKeys = nil }
     }
 
     func toggleScroll() {
@@ -256,31 +482,26 @@ final class ScreenshotPicker {
         overlays.forEach { $0.ignoresMouseEvents = true }
         redraw()
         preview?.ignoresMouseEvents = true
-        if globalKeys == nil {
-            globalKeys = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if e.keyCode == 49, self.isScrollMode { self.toggleScroll() }
-                }
-            }
-        }
+        installGlobalScrollKeys()
         (bar?.contentView as? ShotToolbar)?.refresh()
-        // 恢复滚动时不能无条件沿用旧基线：停止期间页面可能被手动滚过或被点开新内容，
-        // 后面每帧都会在旧长图底部找不到重叠，一路判「没滚」，最后误报滚到底。
-        if let prev = stitched, let cur = grabCurrent(),
-           !ScreenshotCore.framesConnected(stitched: prev, next: cur) {
-            stitched = cur
+
+        if let prev = stitchedCG, let cur = grabLiveCG(),
+           !ScreenshotCore.framesConnectedCG(stitched: prev, next: cur) {
+            stitchedCG = cur
+            if let sel = selection, cur.width > 0 {
+                stitchedPointScale = sel.width / CGFloat(cur.width)
+            }
+            showPreview()
+            showToast(AppLanguage.localized("页面内容已变化，已重新开始拼接"), seconds: 2.0)
             log.info("暂停期间页面变了，重置长图基线")
         }
-        if stitched == nil { stitched = grabCurrent(); showPreview() }
-        // Retina 下捕获像素是点的一倍，期望新增按真实缩放算。
-        var pxPerPoint = 2.0
-        if let img = stitched {
-            var r = CGRect(origin: .zero, size: img.size)
-            if let cg = img.cgImage(forProposedRect: &r, context: nil, hints: nil), img.size.width > 0 {
-                pxPerPoint = Double(cg.width) / img.size.width
-            }
+        if stitchedCG == nil, let cur = grabLiveCG(), let sel = selection {
+            stitchedCG = cur
+            stitchedPointScale = cur.width > 0 ? sel.width / CGFloat(cur.width) : 1
+            showPreview()
         }
+
+        let pxPerPoint = stitchedPointScale > 0 ? Double(1 / stitchedPointScale) : 2.0
         scrollTask?.cancel()
         scrollTask = Task { @MainActor [weak self] in
             var same = 0.0
@@ -295,33 +516,40 @@ final class ScreenshotPicker {
                 let step = ScreenshotCore.scrollStep(selectionHeight: sel.height)
                 let expected = Int(Double(step) * pxPerPoint)
                 self.nudgeScroll(step: step)
-                // 等页面动画停稳再截（连截两帧一致）：截到动画中间帧必错位，
-                // 这是之前不连续的根源。
-                guard let next = await self.settledGrab() else { break }
-                // 单次拼接：只对长图（唯一基线）拼一次。
-                // ponytail: 之前对 lastView/stitched 各拼一次，两次判定分叉
-                // （一次成功一次门槛失败）后底部错位，后续追加全是重复/断层。
-                let r = ScreenshotCore.stitchVertical(
-                    base: self.stitched ?? next, next: next, expectedAdded: expected
-                )
+                guard let nextCG = await self.settledGrabCG() else { break }
+                let baseCG = self.stitchedCG ?? nextCG
+                let r = await Task.detached(priority: .userInitiated) {
+                    ScreenshotCore.stitchVerticalCG(base: baseCG, next: nextCG, expectedAdded: expected)
+                }.value
                 guard !Task.isCancelled, self.isScrolling else { break }
+
+                // 优先处理高度上限，避免被 identical 分支吞掉或被「已滚到底」提示覆盖。
+                if r.overflow {
+                    self.showPreview()
+                    self.stopScroll(atBottom: false)
+                    self.showToast(AppLanguage.localized("已到图片高度上限（16384px），可先复制或保存"), seconds: 2.6)
+                    break
+                }
                 if r.identical {
-                    // 强证据（像素纹丝不动）算 1 票，对不上（懒加载/动画）只算半票，
-                    // 避免异步内容闪一下就被误判到底。
                     same += r.stable ? 1 : 0.5
                     if ScreenshotCore.scrollHitBottom(streak: same, need: 3) {
-                        // 到底前验证：同倍步长再滚一下、等更久（懒加载内容到齐），
-                        // 位移落在搜索窗内才可信。3 倍步长会甩出 ±240px 窗口，必误判。
                         self.nudgeScroll(step: step)
-                        guard let verify = await self.settledGrab(maxTries: 14, intervalMs: 60) else { break }
+                        guard let verifyCG = await self.settledGrabCG(maxTries: 14, intervalMs: 60) else { break }
                         var recovered = false
                         if !Task.isCancelled, self.isScrolling {
-                            let rv = ScreenshotCore.stitchVertical(
-                                base: self.stitched ?? verify, next: verify, expectedAdded: expected
-                            )
+                            let verifyBase = self.stitchedCG ?? verifyCG
+                            let rv = await Task.detached(priority: .userInitiated) {
+                                ScreenshotCore.stitchVerticalCG(base: verifyBase, next: verifyCG, expectedAdded: expected)
+                            }.value
+                            if rv.overflow {
+                                self.showPreview()
+                                self.stopScroll(atBottom: false)
+                                self.showToast(AppLanguage.localized("已到图片高度上限（16384px），可先复制或保存"), seconds: 2.6)
+                                break
+                            }
                             if !rv.identical {
                                 same = 0
-                                self.stitched = rv.image
+                                self.stitchedCG = rv.image
                                 self.showPreview()
                                 recovered = true
                             }
@@ -333,28 +561,24 @@ final class ScreenshotPicker {
                     }
                     continue
                 }
-                if r.overflow {
-                    self.showPreview()
-                    self.showToast(AppLanguage.localized("已到图片高度上限（16384px），先复制这段再继续"))
-                    self.stopScroll(atBottom: true)
-                    break
-                }
                 same = 0
-                self.stitched = r.image
+                self.stitchedCG = r.image
                 ticks += 1
                 if ticks % 2 == 1 { self.showPreview() }
             }
         }
     }
 
-    /// 滚动后等页面停稳再返回那一帧；两次连截几乎一致才算稳，
-    /// 否则用更长的间隔重试（页面动画/懒加载还在进行中）。
-    private func settledGrab(maxTries: Int = 10, intervalMs: UInt64 = 50) async -> NSImage? {
-        var prev = grabCurrent()
+    /// 滚动后等页面停稳再返回那一帧；两次连截几乎一致才算稳。
+    private func settledGrabCG(maxTries: Int = 10, intervalMs: UInt64 = 50) async -> CGImage? {
+        var prev = grabLiveCG()
         for _ in 0..<maxTries {
             try? await Task.sleep(nanoseconds: intervalMs * 1_000_000)
-            guard !Task.isCancelled, isScrolling, let cur = grabCurrent() else { return nil }
-            if ScreenshotCore.framesQuiet(a: prev, b: cur) { return cur }
+            guard !Task.isCancelled, isScrolling, let cur = grabLiveCG() else { return nil }
+            let quiet = await Task.detached(priority: .userInitiated) {
+                ScreenshotCore.framesQuietCG(a: prev, b: cur)
+            }.value
+            if quiet { return cur }
             prev = cur
         }
         return prev
@@ -365,19 +589,25 @@ final class ScreenshotPicker {
         scrollTask?.cancel()
         scrollTask = nil
         redraw()
-        if let g = globalKeys { NSEvent.removeMonitor(g); globalKeys = nil }
         (bar?.contentView as? ShotToolbar)?.refresh()
         if atBottom { showToast(AppLanguage.localized("已滚到底")) }
     }
 
     private func showToast(_ text: String, seconds: TimeInterval = 1.6) {
         toast?.orderOut(nil)
-        let size = NSSize(width: max(180, (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13)]).width + 28), height: 36)
-        let screen = overlays.first?.frame ?? NSScreen.main?.frame ?? .zero
+        let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let width = max(180, min(520, (text as NSString).size(withAttributes: [.font: font]).width + 32))
+        let size = NSSize(width: width, height: 36)
+        let screen = (selection.flatMap { bestOverlay(for: $0)?.frame })
+            ?? overlays.first { $0.frame.contains(NSEvent.mouseLocation) }?.frame
+            ?? overlays.first?.frame ?? NSScreen.main?.frame ?? .zero
         var origin = CGPoint(x: screen.midX - size.width / 2, y: screen.midY + 80)
         if let sel = selection {
             origin = CGPoint(x: sel.midX - size.width / 2, y: sel.midY)
         }
+        origin.x = min(max(origin.x, screen.minX + 12), max(screen.minX + 12, screen.maxX - size.width - 12))
+        origin.y = min(max(origin.y, screen.minY + 12), max(screen.minY + 12, screen.maxY - size.height - 12))
+
         let p = NSPanel(
             contentRect: NSRect(origin: origin, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -389,13 +619,14 @@ final class ScreenshotPicker {
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
+        p.ignoresMouseEvents = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         let root = NSView(frame: NSRect(origin: .zero, size: size))
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.86).cgColor
         root.layer?.cornerRadius = 8
         let lab = NSTextField(labelWithString: text)
-        lab.font = .systemFont(ofSize: 13, weight: .medium)
+        lab.font = font
         lab.textColor = .white
         lab.alignment = .center
         lab.frame = root.bounds.insetBy(dx: 8, dy: 8)
@@ -412,13 +643,19 @@ final class ScreenshotPicker {
 
     private func exitScrollMode() {
         stopScroll()
+        removeGlobalScrollKeys()
+        previewTask?.cancel()
+        previewTask = nil
+        previewGen += 1
         isScrollMode = false
         overlays.forEach { $0.ignoresMouseEvents = false }
         preview?.orderOut(nil)
         preview = nil
         toast?.orderOut(nil)
         toast = nil
-        stitched = nil
+        stitchedCG = nil
+        restoreOverlayFocus()
+        redraw()
         (bar?.contentView as? ShotToolbar)?.refresh()
         if let sel = selection { relayoutBar(sel) }
     }
@@ -428,32 +665,48 @@ final class ScreenshotPicker {
         let mouse = NSEvent.mouseLocation
         let cocoa = CGRect(x: mouse.x, y: mouse.y, width: 1, height: 1)
         let loc = ScreenshotCore.cgRect(fromCocoa: cocoa, mainHeight: ScreenshotCore.mainHeight).origin
-        // 标成连续像素，魔法鼠标平滑不会把离散档吞掉。
         guard let e = CGEvent(
             scrollWheelEvent2Source: wheelSource, units: .pixel,
             wheelCount: 1, wheel1: -step, wheel2: 0, wheel3: 0
         ) else { return }
         e.location = loc
         e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        // 打上本 App 滚轮标记，避开「魔法鼠标」滚轮倍速对滚动步长的改写。
+        e.setIntegerValueField(.eventSourceUserData, value: ScrollTap.marker)
         e.post(tap: .cghidEventTap)
     }
 
     private func showPreview() {
-        guard let img = stitched, let sel = selection else { return }
-        if preview == nil {
-            let p = ShotScrollPreview()
-            preview = p
+        guard let cg = stitchedCG, let sel = selection else { return }
+        let pointSize = NSSize(width: CGFloat(cg.width) * stitchedPointScale,
+                               height: CGFloat(cg.height) * stitchedPointScale)
+        let label = "\(Int(pointSize.width))×\(Int(pointSize.height))"
+        previewTask?.cancel()
+        previewGen += 1
+        let gen = previewGen
+        previewTask = Task { @MainActor [weak self] in
+            let thumbCG = await Task.detached(priority: .userInitiated) {
+                ScreenshotCore.scrollPreviewThumbCG(cg, pointSize: pointSize)
+            }.value
+            guard let self, !Task.isCancelled, self.previewGen == gen,
+                  self.isScrollMode, self.isActive else { return }
+            let thumbSize = ScreenshotCore.scrollPreviewSize(image: pointSize)
+            let thumb = thumbCG.map { NSImage(cgImage: $0, size: thumbSize) }
+                ?? NSImage(cgImage: cg, size: pointSize)
+            if self.preview == nil {
+                let p = ShotScrollPreview()
+                p.ignoresMouseEvents = true
+                self.preview = p
+            }
+            self.preview?.show(thumb, label: label)
+            let screen = self.bestOverlay(for: sel)?.frame ?? NSScreen.main?.frame ?? .zero
+            let size = self.preview?.frame.size ?? thumbSize
+            self.preview?.setFrame(
+                ScreenshotCore.scrollPreviewFrame(selection: sel, size: size, screen: screen),
+                display: true
+            )
+            self.preview?.orderFrontRegardless()
         }
-        preview?.show(
-            ScreenshotCore.scrollPreviewThumb(img),
-            label: "\(Int(img.size.width))×\(Int(img.size.height))"
-        )
-        let screen = overlays.first { $0.frame.intersects(sel) }?.frame
-            ?? NSScreen.main?.frame ?? .zero
-        let size = preview?.frame.size ?? ScreenshotCore.scrollPreviewSize(image: img.size)
-        let extra = CGSize(width: size.width, height: size.height)
-        preview?.setFrame(ScreenshotCore.scrollPreviewFrame(selection: sel, size: extra, screen: screen), display: true)
-        preview?.orderFrontRegardless()
     }
 
     fileprivate func mouseMoved(_ global: CGPoint) {
@@ -486,11 +739,7 @@ final class ScreenshotPicker {
                 NSCursor.closedHand.set()
                 return
             }
-            pinned = false
-            bar?.orderOut(nil)
-            bar = nil
-            ocrPanel?.orderOut(nil)
-            ocrPanel = nil
+            clearSelection()
         }
         dragStart = global
         if let win = ScreenshotCore.window(at: global, in: wins) {
@@ -506,13 +755,13 @@ final class ScreenshotPicker {
         if let origin = moveOrigin, let base = moveRect {
             let d = CGPoint(x: global.x - origin.x, y: global.y - origin.y)
             selection = ScreenshotCore.move(base, by: d, in: screenUnion)
-            if let sel = selection { relayoutBar(sel) }
+            if let sel = selection { relayoutBar(sel, forceAttach: true) }
             redraw()
             return
         }
         if let h = handle, let sel = selection {
             selection = ScreenshotCore.resize(sel, h, to: global)
-            if let sel = selection { relayoutBar(sel) }
+            if let sel = selection { relayoutBar(sel, forceAttach: true) }
             redraw()
             return
         }
@@ -545,43 +794,85 @@ final class ScreenshotPicker {
         }
     }
 
+    /// 仅在「已钉选区、未选标注工具且点击落在选区内」时允许双击复制，避免误退出。
     fileprivate func doubleClick(_ global: CGPoint) {
+        guard pinned, canvas == nil, !isScrollMode,
+              let sel = selection, sel.contains(global) else { return }
         copyShot()
     }
 
+    /// 右键：文字编辑中取消当前输入；有选区时取消选区回到重新框选；无选区时直接退出。
+    func rightClick() {
+        if let canvas, canvas.isEditingText {
+            canvas.cancelText()
+            return
+        }
+        if pinned || selection != nil || canvas != nil || isScrollMode {
+            clearSelection()
+            return
+        }
+        cancel()
+    }
+
+    private func clearSelection() {
+        if isScrollMode { exitScrollMode() }
+        canvas?.removeFromSuperview()
+        canvas = nil
+        ocrTask?.cancel()
+        ocrTask = nil
+        isRunningOCR = false
+        bar?.orderOut(nil)
+        bar = nil
+        ocrPanel?.orderOut(nil)
+        ocrPanel = nil
+        pinned = false
+        barManuallyMoved = false
+        selection = nil
+        dragStart = nil
+        handle = nil
+        moveOrigin = nil
+        moveRect = nil
+        NSCursor.arrow.set()
+        focusActiveOverlay()
+        redraw()
+    }
+
     private func handleKey(_ event: NSEvent) -> Bool {
+        if let ocrPanel, ocrPanel.isVisible, NSApp.keyWindow === ocrPanel {
+            if ocrPanel.handleShortcut(event) { return true }
+        }
+        let hasMod = !event.modifierFlags.intersection([.command, .control, .option]).isEmpty
         if let canvas {
-            // 正在输入标注文字：⌘C / Esc 归文本框（否则复制走整张图、Esc 直接退出截图）。
-            if canvas.isEditingText, event.keyCode != 36, event.keyCode != 76 { return false }
+            if canvas.isEditingText {
+                return canvas.handleTextShortcut(event)
+            }
             if event.modifierFlags.contains(.command) {
                 switch event.keyCode {
                 case 6: canvas.undo(); return true
                 case 8: canvas.copyImage(); return true
-                case 1: canvas.saveImage(); return true
+                case 1: saveShot(); return true
                 default: break
                 }
             }
-            if event.keyCode == 53 { cancel(); return true }
-            if event.keyCode == 36 || event.keyCode == 76 {
-                if canvas.window?.firstResponder is NSTextView { return false }
+            if event.keyCode == 53 && !hasMod { cancel(); return true }
+            if (event.keyCode == 36 || event.keyCode == 76) && !hasMod {
                 canvas.copyImage(); return true
             }
             return false
         }
         switch event.keyCode {
         case 49:
-            if isScrollMode { toggleScroll(); return true }
+            if isScrollMode && !hasMod { toggleScroll(); return true }
             return false
         case 36, 76:
-            if isScrollMode { return false }
-            copyShot(); return true
-        case 53: cancel(); return true
+            if isScrollMode || hasMod { return false }
+            if pinned, selection != nil { copyShot(); return true }
+            return false
+        case 53:
+            if !hasMod { cancel(); return true }
+            return false
         default: return false
         }
-    }
-
-    fileprivate var overlayIDs: Set<UInt32> {
-        Set(overlays.map { UInt32($0.windowNumber) })
     }
 
     fileprivate func state(in screen: NSRect) -> (hover: CGRect?, selection: CGRect?) {
@@ -597,29 +888,55 @@ final class ScreenshotPicker {
     private func teardown() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        ocrTask?.cancel()
+        ocrTask = nil
+        isRunningOCR = false
         bar?.orderOut(nil)
         bar = nil
         ocrPanel?.orderOut(nil)
         ocrPanel = nil
         stopScroll()
+        removeGlobalScrollKeys()
+        previewTask?.cancel()
+        previewTask = nil
+        previewGen += 1
         isScrollMode = false
         preview?.orderOut(nil)
         preview = nil
         toast?.orderOut(nil)
         toast = nil
-        stitched = nil
+        stitchedCG = nil
         canvas?.removeFromSuperview()
         canvas = nil
         overlays.forEach { $0.orderOut(nil) }
         overlays.removeAll()
+        frozenScreens.removeAll()
         hover = nil
         selection = nil
         dragStart = nil
         pinned = false
+        barManuallyMoved = false
         handle = nil
         moveOrigin = nil
         moveRect = nil
         NSCursor.arrow.set()
+
+        let shouldRestoreMain = restoreMainOnExit
+        let prev = previousApp
+        let mainVisible = mainWasVisible
+        restoreMainOnExit = false
+        previousApp = nil
+        mainWasVisible = false
+
+        if shouldRestoreMain || (mainVisible && AppShell.shared.mainWindow?.isVisible == false) {
+            AppShell.shared.showMainWindow()
+        } else if !mainVisible {
+            AppShell.shared.mainWindow?.orderOut(nil)
+            AppShell.shared.syncDockVisibility()
+            if let prev, prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                prev.activate()
+            }
+        }
     }
 }
 
@@ -677,11 +994,13 @@ final class ShotPickView: NSView {
 
     override func mouseMoved(with event: NSEvent) { picker?.mouseMoved(global(event)) }
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 { picker?.doubleClick(global(event)) }
-        else { picker?.mouseDown(global(event)) }
+        let p = global(event)
+        if event.clickCount == 2 { picker?.doubleClick(p) }
+        else { picker?.mouseDown(p) }
     }
     override func mouseDragged(with event: NSEvent) { picker?.mouseDragged(global(event)) }
     override func mouseUp(with event: NSEvent) { picker?.mouseUp(global(event)) }
+    override func rightMouseDown(with event: NSEvent) { picker?.rightClick() }
 
     private func global(_ event: NSEvent) -> CGPoint {
         window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
@@ -693,6 +1012,12 @@ final class ShotPickView: NSView {
         let state = picker.state(in: screen)
         func local(_ r: CGRect) -> CGRect {
             window.convertFromScreen(r)
+        }
+
+        // 非滚动模式先画冻结底图，定格瞬态画面；进入滚动模式后不画底图以透出实时桌面。
+        if let cg = picker.frozenImage(for: screen), let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.interpolationQuality = .none
+            ctx.draw(cg, in: bounds)
         }
 
         let dim = NSBezierPath(rect: bounds)
@@ -715,17 +1040,19 @@ final class ShotPickView: NSView {
             let p = NSBezierPath(rect: r.insetBy(dx: 0.5, dy: 0.5))
             p.lineWidth = 2
             p.stroke()
-            if picker.isPinned && !picker.isEditing && !picker.isScrollMode {
-                NSColor.white.setFill()
-                NSColor.systemBlue.setStroke()
-                for c in ScreenshotCore.handleCenters(r).values {
-                    let h = NSRect(x: c.x - 4, y: c.y - 4, width: 8, height: 8)
-                    let hp = NSBezierPath(roundedRect: h, xRadius: 1, yRadius: 1)
-                    hp.fill()
-                    hp.lineWidth = 1
-                    hp.stroke()
+            if !picker.isEditing && !picker.isScrollMode {
+                if picker.isPinned {
+                    NSColor.white.setFill()
+                    NSColor.systemBlue.setStroke()
+                    for c in ScreenshotCore.handleCenters(r).values {
+                        let h = NSRect(x: c.x - 4, y: c.y - 4, width: 8, height: 8)
+                        let hp = NSBezierPath(roundedRect: h, xRadius: 1, yRadius: 1)
+                        hp.fill()
+                        hp.lineWidth = 1
+                        hp.stroke()
+                    }
                 }
-                let label = "\(Int(sel.width)) × \(Int(sel.height))"
+                let label = "\(Int(sel.width.rounded())) × \(Int(sel.height.rounded()))"
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
                     .foregroundColor: NSColor.white,
@@ -733,6 +1060,8 @@ final class ShotPickView: NSView {
                 let size = (label as NSString).size(withAttributes: attrs)
                 var labOrigin = CGPoint(x: r.minX + 6, y: r.maxY + 6)
                 if labOrigin.y + 18 > bounds.maxY { labOrigin.y = r.maxY - 22 }
+                if labOrigin.x + size.width + 8 > bounds.maxX { labOrigin.x = max(4, bounds.maxX - size.width - 8) }
+                if labOrigin.x < 4 { labOrigin.x = 4 }
                 NSColor.black.withAlphaComponent(0.7).setFill()
                 NSBezierPath(roundedRect: NSRect(x: labOrigin.x - 4, y: labOrigin.y - 2, width: size.width + 8, height: size.height + 4), xRadius: 4, yRadius: 4).fill()
                 (label as NSString).draw(at: labOrigin, withAttributes: attrs)
@@ -742,11 +1071,11 @@ final class ShotPickView: NSView {
 
         let hint: String
         if picker.isScrollMode {
-            hint = picker.isScrolling ? "" : AppLanguage.localized("点击「开始」或空格 · 鼠标移入选区自动滚动，移出暂停")
+            hint = picker.isScrolling ? "" : AppLanguage.localized("点击「开始」或空格 · 鼠标移入选区自动滚动，移出暂停 · esc 退出")
         } else if picker.isPinned {
-            hint = AppLanguage.localized("拖动选区平移 · 手柄调大小 · 双击复制 · esc 取消")
+            hint = AppLanguage.localized("拖动选区平移 · 手柄调大小 · 双击复制 · 右键重选 · esc 取消")
         } else {
-            hint = AppLanguage.localized("点击窗口或拖拽选区 · esc 取消")
+            hint = AppLanguage.localized("点击窗口或拖拽选区 · 右键 / esc 取消")
         }
         guard !hint.isEmpty else { return }
         let ha: [NSAttributedString.Key: Any] = [

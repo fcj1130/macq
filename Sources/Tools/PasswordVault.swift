@@ -47,6 +47,8 @@ struct PasswordEntry: Identifiable, Codable, Hashable {
     var autoType = ""
     var createdAt = Date()
     var updatedAt = Date()
+    /// 上一次被自动输入的时间。nil = 从没用过，排序时排最后
+    var lastUsedAt: Date?
 
     /// 标签统一成：去首尾空白、去空串、忽略大小写去重
     mutating func normalizeTags() {
@@ -76,6 +78,19 @@ struct PasswordEntry: Identifiable, Codable, Hashable {
         autoType = try container.decodeIfPresent(String.self, forKey: .autoType) ?? ""
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        lastUsedAt = try container.decodeIfPresent(Date.self, forKey: .lastUsedAt)
+    }
+
+    /// 判断两条记录的用户可编辑内容是否一致（忽略 lastUsedAt / createdAt / updatedAt 等元数据）。
+    func hasSameEditableContent(as other: PasswordEntry) -> Bool {
+        groupID == other.groupID
+            && title == other.title
+            && username == other.username
+            && secret == other.secret
+            && url == other.url
+            && tags == other.tags
+            && notes == other.notes
+            && sequenceID == other.sequenceID
     }
 
     /// 搜索用：所有可搜字段拼在一起
@@ -172,6 +187,7 @@ enum VaultCrypto {
     /// 迭代次数：M 系列实测约 70ms，解锁无感，同时拉高离线爆破成本
     static let defaultIterations = 400_000
     static let minIterations = 100_000
+    static let maxIterations = 5_000_000
 
     /// 口令先做 Unicode 规范化：不同输入法产生的等价字符串必须算出同一把密钥
     private static func normalized(_ raw: String) -> String {
@@ -221,6 +237,9 @@ enum VaultCrypto {
         guard file.kdf == kdfName else {
             throw VaultError.crypto("不支持的密钥派生算法：\(file.kdf)")
         }
+        guard file.iterations <= maxIterations else {
+            throw VaultError.crypto("密钥派生迭代次数异常：\(file.iterations)")
+        }
         let iterations = max(file.iterations, minIterations)
         let key = try deriveKey(from: master, salt: salt, iterations: iterations)
         return (try open(file, key: key), key)
@@ -239,8 +258,11 @@ enum VaultCrypto {
 
     static func randomSalt() -> Data {
         var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        return Data(bytes)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+            return Data(bytes)
+        }
+        // 极端情况下 SecRandomCopyBytes 失败时退回 CryptoKit CSPRNG，绝不返回全零盐
+        return SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
     }
 }
 
