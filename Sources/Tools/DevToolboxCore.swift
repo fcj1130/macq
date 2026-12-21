@@ -492,22 +492,23 @@ enum DevToolboxCore {
         return value
     }
 
-    static func timestampInfo(seconds: Int, now: Date = Date()) -> TimestampInfo {
+    static func timestampInfo(seconds: Int, now: Date = Date(), languageRaw: String? = nil) -> TimestampInfo {
         let date = Date(timeIntervalSince1970: TimeInterval(seconds))
         let iso = Self.isoFormatter.string(from: date)
         let delta = now.timeIntervalSince(date)
         let absDelta = abs(delta)
+        let loc: (String) -> String = { AppLanguage.localized($0, languageRaw: languageRaw) }
         let relative: String
         switch absDelta {
         case ..<60:
-            relative = delta >= 0 ? AppLanguage.localized("刚刚") : String(format: AppLanguage.localized("%d 秒后"), Int(-delta))
+            relative = delta >= 0 ? loc("刚刚") : String(format: loc("%d 秒后"), Int(-delta))
         case ..<3600:
-            relative = delta >= 0 ? String(format: AppLanguage.localized("%d 分钟前"), Int(delta / 60)) : String(format: AppLanguage.localized("%d 分钟后"), Int(-delta / 60))
+            relative = delta >= 0 ? String(format: loc("%d 分钟前"), Int(delta / 60)) : String(format: loc("%d 分钟后"), Int(-delta / 60))
         case ..<86400:
-            relative = delta >= 0 ? String(format: AppLanguage.localized("%d 小时前"), Int(delta / 3600)) : String(format: AppLanguage.localized("%d 小时后"), Int(-delta / 3600))
+            relative = delta >= 0 ? String(format: loc("%d 小时前"), Int(delta / 3600)) : String(format: loc("%d 小时后"), Int(-delta / 3600))
         default:
             let days = Int(min(absDelta / 86400, Double(Int.max - 1)))
-            relative = delta >= 0 ? String(format: AppLanguage.localized("%d 天前"), days) : String(format: AppLanguage.localized("%d 天后"), days)
+            relative = delta >= 0 ? String(format: loc("%d 天前"), days) : String(format: loc("%d 天后"), days)
         }
         let msResult = seconds.multipliedReportingOverflow(by: 1000)
         let milliseconds = msResult.overflow ? (seconds >= 0 ? Int.max : Int.min) : msResult.partialValue

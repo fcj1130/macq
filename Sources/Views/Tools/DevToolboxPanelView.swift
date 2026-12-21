@@ -271,7 +271,9 @@ private struct TimestampTool: View {
 
     /// TimelineView 只在可见时更新，窗口收起时不会空转
     private var info: DevToolboxCore.TimestampInfo? {
-        DevToolboxCore.normalizeTimestamp(input).map { DevToolboxCore.timestampInfo(seconds: $0) }
+        DevToolboxCore.normalizeTimestamp(input).map {
+            DevToolboxCore.timestampInfo(seconds: $0, languageRaw: languageRaw)
+        }
     }
 
     var body: some View {
@@ -491,7 +493,9 @@ private struct UUIDTool: View {
     }
 
     private func generate() {
-        let batch = (0..<count).map { _ in
+        let actualCount = count
+        countText = String(actualCount)
+        let batch = (0..<actualCount).map { _ in
             DevToolboxCore.generateUUID(uppercase: uppercase, hyphenated: hyphenated)
         }
         items.insert(contentsOf: batch, at: 0)
@@ -557,6 +561,8 @@ private struct HashTool: View {
             }
         }
         .padding(14)
+        .onChange(of: input) { _, _ in copiedAlgo = nil }
+        .onChange(of: uppercase) { _, _ in copiedAlgo = nil }
     }
 
     private func row(_ algorithm: DevToolboxCore.HashAlgorithm) -> some View {
@@ -792,6 +798,8 @@ private struct QRTool: View {
     private func loadDecodeImage(_ image: NSImage) {
         decodeImage = image
         decodeResults = DevToolboxCore.qrDecode(image)
+        copiedDecode = nil
+        hoverDecode = nil
     }
 
     private func pickDecodeImage() {
@@ -1313,6 +1321,8 @@ private struct PasswordTool: View {
         var c = tool.password
         c.length = length
         c.count = count
+        lengthText = String(c.length)
+        countText = String(c.count)
         tool.password = c                    // 顺手把钳制后的值持久化
         var rng = SystemRandomNumberGenerator()
         let fresh = DevToolboxCore.PasswordGen.generate(c, rng: &rng)
