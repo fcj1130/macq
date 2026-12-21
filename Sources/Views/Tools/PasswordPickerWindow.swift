@@ -64,8 +64,8 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
     private nonisolated(unsafe) var keyMonitor: Any?
     private var hasPositioned = false
     /// 在 `.accessory` 模式下调用 `NSApp.hide(nil)` 交还焦点后，稍后静默复位 `isHidden`，
-    /// 避免影响剪贴板 / 魔法搜索等其它浮层下次唤起。
-    private var unhideWorkItem: DispatchWorkItem?
+    /// 避免影响剪贴板 / 开发者工具箱 / 魔法搜索等其它浮层下次唤起。
+    private static var unhideWorkItem: DispatchWorkItem?
     var onFocusLost: (() -> Void)?
     var onCancel: (() -> Void)?
 
@@ -106,8 +106,7 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
     var windowNumber: Int { window.windowNumber }
 
     func show(phase: Phase) {
-        unhideWorkItem?.cancel()
-        unhideWorkItem = nil
+        Self.cancelScheduledUnhide()
         if NSApp.isHidden {
             NSApp.unhideWithoutActivation()
         }
@@ -138,51 +137,83 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
     }
 
     /// 收起选择框。
-    /// `restoreFocus`：主动收起（选好密码 / Esc / 再次按热键）为 true，在 `.accessory` 模式下
-    /// 若无其它可见用户窗口则调 `NSApp.hide(nil)` 强制 WindowServer 立即释放本进程的 Key Window；
-    /// 被动失焦（用户点去了别的 app）传 false，避免干扰用户刚切换的新窗口。
+    /// `restoreFocus`：主动收起（选好密码 / Esc / 再次按热键）为 true：
+    /// 1. 临时禁止开发者工具箱等其它非激活面板在 `orderOut` 瞬间被动接盘 Key Window；
+    /// 2. 在 `.accessory` 模式下若无其它可聚焦用户窗口，立刻调 `NSApp.hide(nil)` 强制 WindowServer 释放焦点；
+    /// 3. 被动失焦（用户点去了别的 app）传 false，避免干扰用户刚切换的新窗口。
     func hide(restoreFocus: Bool = true) {
         state.master = ""
         guard window.isVisible else { return }
+        let hasOtherWindows = hasOtherVisibleUserWindows()
+        if restoreFocus {
+            DevToolboxPanel.suppressAutoKey = true
+        }
         window.makeFirstResponder(nil)
         window.resignKey()
         window.orderOut(nil)
+        if restoreFocus {
+            if let remainingKey = NSApp.keyWindow, remainingKey !== window, remainingKey is NSPanel {
+                remainingKey.resignKey()
+            }
+            DispatchQueue.main.async {
+                DevToolboxPanel.suppressAutoKey = false
+            }
+        }
 
         if restoreFocus,
            Self.shouldHideAppOnDismiss(
                policy: NSApp.activationPolicy(),
-               hasOtherVisibleWindows: hasOtherVisibleUserWindows()
+               hasOtherVisibleWindows: hasOtherWindows
            ) {
-            NSApp.hide(nil)
-            scheduleUnhideReset()
+            Self.forceHideAppToReleaseFocus(autoRestoreAfter: 0.25)
         }
     }
 
-    /// 仅在纯菜单栏模式（.accessory，主窗口已关闭）且屏幕无其它 MacQ 用户窗口时隐藏应用交权。
+    /// 仅在纯菜单栏模式（.accessory，主窗口已关闭）且屏幕无其它可聚焦的 MacQ 用户窗口时立刻隐藏应用交权。
     static func shouldHideAppOnDismiss(policy: NSApplication.ActivationPolicy,
                                        hasOtherVisibleWindows: Bool) -> Bool {
         policy == .accessory && !hasOtherVisibleWindows
+    }
+
+    /// 兜底强行交权：当 `.accessory` 模式下后台开着开发者工具箱等常驻面板导致 WindowServer 仍把焦点扣在本进程时，
+    /// 调 `NSApp.hide(nil)` 强制把 Key Window 推回目标 app，并在完成后静默 `unhideWithoutActivation()` 恢复原位。
+    static func forceHideAppToReleaseFocus(autoRestoreAfter delay: TimeInterval?) {
+        cancelScheduledUnhide()
+        NSApp.hide(nil)
+        let fallbackDelay = delay ?? 10.0
+        let item = DispatchWorkItem {
+            MainActor.assumeIsolated {
+                Self.restoreHiddenAppIfNeeded()
+            }
+        }
+        unhideWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + fallbackDelay, execute: item)
+    }
+
+    /// 自动输入完成 / 中止 / 超时后静默恢复被兜底隐藏的后台浮窗（不激活、不抢焦点）
+    static func restoreHiddenAppIfNeeded() {
+        cancelScheduledUnhide()
+        guard NSApp.isHidden else { return }
+        DevToolboxPanel.suppressAutoKey = true
+        NSApp.unhideWithoutActivation()
+        DispatchQueue.main.async {
+            DevToolboxPanel.suppressAutoKey = false
+        }
+    }
+
+    private static func cancelScheduledUnhide() {
+        unhideWorkItem?.cancel()
+        unhideWorkItem = nil
     }
 
     private func hasOtherVisibleUserWindows() -> Bool {
         NSApp.windows.contains { other in
             other !== window
                 && other.isVisible
+                && other.canBecomeKey
                 && other.level != .statusBar
                 && !String(describing: type(of: other)).contains("StatusBar")
         }
-    }
-
-    private func scheduleUnhideReset() {
-        unhideWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, !self.window.isVisible, NSApp.isHidden else { return }
-                NSApp.unhideWithoutActivation()
-            }
-        }
-        unhideWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
     }
 
     func windowWillClose(_ notification: Notification) {

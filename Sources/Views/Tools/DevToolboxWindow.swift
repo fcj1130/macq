@@ -4,13 +4,22 @@ import SwiftUI
 
 private let logger = Logger(subsystem: "com.mymy.macq", category: "devtoolbox")
 
+/// 可在其它浮层（如密码选择框）收起交权瞬间临时禁止被动接盘 Key Window 的 NSPanel。
+final class DevToolboxPanel: NSPanel {
+    @MainActor static var suppressAutoKey = false
+
+    override var canBecomeKey: Bool {
+        !Self.suppressAutoKey && super.canBecomeKey
+    }
+}
+
 /// 开发者工具箱浮层窗口：与剪贴板历史窗口同一套浮层语义。
 ///
 /// NSPanel + .nonactivatingPanel：能拿键盘焦点但不激活 MacQ，与主窗口互不影响；
 /// 失焦自动收起；esc 收起。↑↓ 在左侧工具导航间切换。
 @MainActor
 final class DevToolboxWindow: NSObject, NSWindowDelegate {
-    private let window: NSPanel
+    private let window: DevToolboxPanel
     private let tool: DevToolbox
     let state: DevToolboxPanelState
 
@@ -26,7 +35,7 @@ final class DevToolboxWindow: NSObject, NSWindowDelegate {
         state = DevToolboxPanelState(selected: first)
         let hosting = NSHostingController(rootView: DevToolboxPanelView(tool: tool, state: state))
         hosting.sizingOptions = []   // 由窗口决定尺寸，别让 SwiftUI 反向拟合
-        let panel = NSPanel(contentViewController: hosting)
+        let panel = DevToolboxPanel(contentViewController: hosting)
         panel.title = AppLanguage.localized("开发者工具箱")
         panel.styleMask = [.titled, .closable, .resizable, .nonactivatingPanel]
         panel.titlebarAppearsTransparent = true

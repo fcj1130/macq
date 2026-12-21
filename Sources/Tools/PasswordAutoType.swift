@@ -117,13 +117,11 @@ enum AutoTypeTargetReader {
     }
 
     /// 显式把激活权与 Key Window 交还给目标 app 及其原窗口。
-    /// 只调无参 `app.activate()` 在 macOS 14+ 协作式激活及 `.accessory` 模式下经常无法把 Key Window 推回原窗口。
+    /// 即使非激活面板未改变 `NSApp.isActive`，也应显式 yieldActivation + activate + AX 推前。
     static func restoreFocus(to target: AutoTypeTarget) {
         guard let app = NSRunningApplication(processIdentifier: target.pid) else { return }
         if #available(macOS 14.0, *) {
-            if NSApp.isActive {
-                NSApp.yieldActivation(to: app)
-            }
+            NSApp.yieldActivation(to: app)
             app.activate()
         } else {
             app.activate(options: .activateIgnoringOtherApps)
@@ -479,10 +477,14 @@ enum AutoTypeRunner {
 
     /// 当前这一次输入的序号。自增一次 = 让还在排队（含等待前台回位）的后续事件全部作废。
     private static var runSerial = 0
+    /// 当前这次自动输入结束（完成 / 中止 / 超时 / 取消）后的收尾回调，至多执行一次。
+    private static var activeOnFinish: (() -> Void)?
 
     /// 预占一个新序号（用于 waitThenType 阶段，这样锁定或新热键 cancel() 能中止尚未开打的等待）
-    static func prepare() -> Int {
+    static func prepare(onFinish: (() -> Void)? = nil) -> Int {
+        finishActiveRun()
         runSerial += 1
+        activeOnFinish = onFinish
         return runSerial
     }
 
@@ -490,9 +492,22 @@ enum AutoTypeRunner {
         serial == runSerial
     }
 
+    /// 等待焦点超时放弃时调用，确保收尾回调仍被触发
+    static func finish(serial: Int) {
+        guard serial == runSerial else { return }
+        finishActiveRun()
+    }
+
+    private static func finishActiveRun() {
+        let callback = activeOnFinish
+        activeOnFinish = nil
+        callback?()
+    }
+
     static func run(events: [AutoTypeEvent], targetPID: pid_t, serial: Int? = nil) {
         guard SystemPermissions.trusted else {
             log.error("缺少辅助功能权限，自动输入无法进行")
+            if let serial { finish(serial: serial) }
             return
         }
         let activeSerial: Int
@@ -500,6 +515,7 @@ enum AutoTypeRunner {
             guard serial == runSerial else { return }
             activeSerial = serial
         } else {
+            finishActiveRun()
             runSerial += 1
             activeSerial = runSerial
         }
@@ -511,6 +527,7 @@ enum AutoTypeRunner {
     /// 事件是排队在主队列里的，不主动作废会继续往目标窗口里敲。
     static func cancel() {
         runSerial += 1
+        finishActiveRun()
         log.info("自动输入已取消")
     }
 
@@ -537,11 +554,13 @@ enum AutoTypeRunner {
         guard serial == runSerial else { return }
         guard index < events.count else {
             log.info("自动输入完成，共 \(events.count) 个事件")
+            finishActiveRun()
             return
         }
         // 每一步发送前核对前台进程仍是目标 app：中途弹通知或切窗口立刻中止，防止把密码打进别的窗口。
         if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front != targetPID {
             log.error("前台应用已从 pid \(targetPID, privacy: .public) 切到 \(front, privacy: .public)，中止自动输入")
+            finishActiveRun()
             return
         }
         var wait = stepDelay

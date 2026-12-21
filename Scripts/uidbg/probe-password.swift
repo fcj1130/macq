@@ -487,11 +487,33 @@ func runProbe() {
         expect(true, "超高 iterations 已被安全拦截")
     }
 
-    // AutoTypeRunner.prepare + cancel 联动
-    let serial = AutoTypeRunner.prepare()
+    // AutoTypeRunner.prepare + cancel / finish 收尾回调（至多执行一次）
+    var finishCount = 0
+    let serial = AutoTypeRunner.prepare { finishCount += 1 }
     expect(AutoTypeRunner.isValid(serial), "新预占序号有效")
     AutoTypeRunner.cancel()
     expect(!AutoTypeRunner.isValid(serial), "cancel() 后等待中的序号立刻失效")
+    expect(finishCount == 1, "cancel() 触发一次收尾回调", "count=\(finishCount)")
+    AutoTypeRunner.finish(serial: serial)
+    expect(finishCount == 1, "失效序号调用 finish() 不重复触发收尾回调", "count=\(finishCount)")
+    let serial2 = AutoTypeRunner.prepare { finishCount += 1 }
+    AutoTypeRunner.finish(serial: serial2)
+    AutoTypeRunner.finish(serial: serial2)
+    expect(finishCount == 2, "有效序号 finish() 仅触发一次收尾回调", "count=\(finishCount)")
+
+    // DevToolboxPanel 临时抑制被动接盘 Key Window
+    let guardedPanel = DevToolboxPanel(
+        contentRect: NSRect(x: 0, y: 0, width: 200, height: 120),
+        styleMask: [.titled, .closable, .nonactivatingPanel],
+        backing: .buffered,
+        defer: false
+    )
+    DevToolboxPanel.suppressAutoKey = false
+    expect(guardedPanel.canBecomeKey, "正常状态下 DevToolboxPanel 可成为 Key Window")
+    DevToolboxPanel.suppressAutoKey = true
+    expect(!guardedPanel.canBecomeKey, "抑制接盘期间 DevToolboxPanel 不可成为 Key Window")
+    DevToolboxPanel.suppressAutoKey = false
+    expect(guardedPanel.canBecomeKey, "解除抑制后 DevToolboxPanel 恢复可成为 Key Window")
 
     // markUsed 后草稿不算未保存修改，且保存草稿不抹掉已记录的 lastUsedAt
     let beforeUseDraft = safeStore.entries[0]

@@ -367,17 +367,25 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
         }
         logger.info("自动输入到 pid \(target.pid, privacy: .public)，来源=\(resolved.source.rawValue, privacy: .public)，序列=\(sequence, privacy: .public)")
         store.markUsed(entry.id)
-        // 主动把激活权和 Key Window 推回目标窗口，并留出短暂回位缓冲再校验开打
+        // 主动把激活权和 Key Window 推回目标窗口，并留出短暂回位缓冲再校验开打；
+        // 若 `.accessory` 模式下后台还有常驻浮窗（如开发者工具箱）导致 WindowServer 扣住焦点，
+        // waitThenType 会兜底 hide 交权并在本次自动输入完成后静默恢复后台浮窗。
         AutoTypeTargetReader.restoreFocus(to: target)
-        let serial = AutoTypeRunner.prepare()
+        let serial = AutoTypeRunner.prepare {
+            PasswordPickerWindow.restoreHiddenAppIfNeeded()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            Self.waitThenType(events: events, target: target, attempts: 20, serial: serial)
+            Self.waitThenType(events: events, target: target, attempts: 20, serial: serial, didForceHide: false)
         }
         return true
     }
 
     /// 等目标 app 与窗口真正拿回键盘焦点再敲键（浮层收起、WindowServer 交还 Key Window 之间是异步的）
-    private static func waitThenType(events: [AutoTypeEvent], target: AutoTypeTarget, attempts: Int, serial: Int) {
+    private static func waitThenType(events: [AutoTypeEvent],
+                                     target: AutoTypeTarget,
+                                     attempts: Int,
+                                     serial: Int,
+                                     didForceHide: Bool) {
         guard AutoTypeRunner.isValid(serial) else { return }
         let own = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -389,7 +397,18 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
             // 等了一秒还没回来就别硬打了：这时候敲下去会打到错误窗口或全打空
             guard attempts > 0 else {
                 AutoTypeRunner.logFailure("目标 pid \(target.pid) 没有拿回焦点（front=\(front ?? 0) axFocused=\(axFocused ?? 0)），已放弃自动输入")
+                AutoTypeRunner.finish(serial: serial)
                 return
+            }
+            var forcedHide = didForceHide
+            // 第一级无闪烁交权后若系统焦点仍粘在 MacQ（典型场景：主窗口已关处于 .accessory，
+            // 且后台开着开发者工具箱等常驻面板），兜底调 NSApp.hide(nil) 强制 WindowServer 放权，
+            // 等整段自动输入结束后再静默 unhideWithoutActivation 恢复原位。
+            if !forcedHide,
+               NSApp.activationPolicy() == .accessory,
+               (front == own || axFocused == own) {
+                PasswordPickerWindow.forceHideAppToReleaseFocus(autoRestoreAfter: nil)
+                forcedHide = true
             }
             // 仅在仍是我们自己占着前台/系统焦点，或前台已是目标但 Key Window 未回位时才补一次交权；
             // 若用户中途主动切到了别的 app，绝不强抢焦点。
@@ -397,7 +416,7 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
                 AutoTypeTargetReader.restoreFocus(to: target)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                waitThenType(events: events, target: target, attempts: attempts - 1, serial: serial)
+                waitThenType(events: events, target: target, attempts: attempts - 1, serial: serial, didForceHide: forcedHide)
             }
             return
         }
@@ -423,8 +442,8 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     func showPicker(phase: PasswordPickerWindow.Phase) {
         if picker == nil {
             let window = PasswordPickerWindow(tool: self)
-            window.onFocusLost = { [weak self] in self?.dismissPicker() }
-            window.onCancel = { [weak self] in self?.dismissPicker() }
+            window.onFocusLost = { [weak self] in self?.dismissPicker(restoreFocus: false) }
+            window.onCancel = { [weak self] in self?.dismissPicker(restoreFocus: true) }
             picker = window
         }
         picker?.show(phase: phase)
@@ -433,10 +452,23 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
     func hidePicker() { picker?.hide() }
 
     /// 主动取消或失焦关闭浮层：一并清理 pendingTarget，防止之后在主窗口误打进陈旧目标。
-    func dismissPicker() {
+    /// 主动取消（Esc / 再次按热键）时顺手把焦点交还给原外部目标窗口。
+    func dismissPicker(restoreFocus: Bool = true) {
+        let target = restoreFocus ? pendingTarget : nil
         pendingTarget = nil
         pendingCandidates = []
-        picker?.hide()
+        picker?.hide(restoreFocus: restoreFocus)
+        if let target {
+            AutoTypeTargetReader.restoreFocus(to: target)
+            if NSApp.activationPolicy() == .accessory {
+                let own = ProcessInfo.processInfo.processIdentifier
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    guard AutoTypeTargetReader.focusedApplicationPID() == own else { return }
+                    PasswordPickerWindow.forceHideAppToReleaseFocus(autoRestoreAfter: 0.25)
+                    AutoTypeTargetReader.restoreFocus(to: target)
+                }
+            }
+        }
     }
 
     var isPickerVisible: Bool { picker?.isVisible ?? false }
