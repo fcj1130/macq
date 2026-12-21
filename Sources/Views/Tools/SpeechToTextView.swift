@@ -72,7 +72,13 @@ struct SpeechToTextView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear(perform: adoptIfNeeded)
+        .onAppear {
+            tool.refreshPermission()
+            adoptIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            tool.refreshPermission()
+        }
     }
 
     /// 有已下载的模型、但当前记录为空或指向未下载的模型时，自动认领第一个
@@ -227,7 +233,7 @@ struct SpeechToTextView: View {
             .background(color.opacity(0.12), in: Capsule())
     }
 
-    /// 识别设置：长按键、语言、繁转简、自动回车、预热、上次结果
+    /// 识别设置：长按键、语言、下载源、繁转简、自动回车、上次结果
     private func settingsRow() -> some View {
         @Bindable var tool = tool
 
@@ -235,7 +241,7 @@ struct SpeechToTextView: View {
             HStack(spacing: 14) {
                 Picker(tr("长按说话"), selection: $tool.holdKey) {
                     ForEach(SpeechHoldKey.allCases) { key in
-                        Text(tr(key.title)).tag(key)
+                        Text(key.title).tag(key)
                     }
                 }
                 .pickerStyle(.menu)
@@ -254,7 +260,7 @@ struct SpeechToTextView: View {
 
                 Picker(tr("下载源"), selection: $tool.downloadSource) {
                     ForEach(SpeechDownloadSource.allCases) { source in
-                        Text(tr(source.title)).tag(source)
+                        Text(source.title).tag(source)
                     }
                 }
                 .pickerStyle(.menu)
@@ -264,9 +270,6 @@ struct SpeechToTextView: View {
                     .toggleStyle(.checkbox)
                 Toggle(tr("自动回车"), isOn: $tool.autoEnter)
                     .toggleStyle(.checkbox)
-                Toggle(tr("麦克风预热"), isOn: $tool.preroll)
-                    .toggleStyle(.checkbox)
-                    .help(tr("常驻录音缓冲 450ms，按下即录；关闭后系统麦克风指示灯只在说话时亮"))
 
                 Spacer()
             }
@@ -276,43 +279,55 @@ struct SpeechToTextView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .textSelection(.enabled)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
     }
 
-    /// 权限没给全时的提示条
+    /// 权限没给全时的提示条（依赖 tool 的可观察状态，授权切回后自动刷新）
     @ViewBuilder
     private func permissionBanner() -> some View {
-        let needsAX = !SystemPermissions.trusted || !SystemPermissions.listenAccess
-        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        let needsMic = micStatus == .denied || micStatus == .notDetermined
+        let needsAX = !tool.trusted || !tool.listenAccess
+        let needsMic = tool.micStatus != .authorized
 
         if needsAX || needsMic {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    if needsAX {
-                        Text(tr("需要辅助功能与输入监控权限才能监听长按键"))
-                            .font(.caption)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if needsAX {
+                            Text(tr("需要辅助功能与输入监控权限才能监听长按键"))
+                                .font(.caption)
+                        }
+                        if needsMic {
+                            Text(tr("需要麦克风权限才能录音"))
+                                .font(.caption)
+                        }
                     }
+                    Spacer()
+                }
+                HStack(spacing: 8) {
                     if needsMic {
-                        Text(tr("需要麦克风权限才能录音"))
-                            .font(.caption)
+                        Button(tr("授权麦克风")) { tool.requestMicrophone() }
+                            .controlSize(.small)
                     }
-                }
-                Spacer()
-                if needsMic {
-                    Button(tr("授权麦克风")) { tool.requestMicrophone() }
+                    if needsAX {
+                        Button(tr("请求授权")) { tool.requestPermission() }
+                            .controlSize(.small)
+                        Button(tr("打开「辅助功能」设置")) { tool.openAccessibilitySettings() }
+                            .controlSize(.small)
+                        Button(tr("打开「输入监控」设置")) { tool.openInputMonitoringSettings() }
+                            .controlSize(.small)
+                    }
+                    Button(tr("重新检测")) { tool.refreshPermission() }
                         .controlSize(.small)
-                }
-                if needsAX {
-                    Button(tr("去授权")) { SystemPermissions.request() }
-                        .controlSize(.small)
-                    Button(tr("打开设置")) { SystemPermissions.openAccessibilitySettings() }
-                        .controlSize(.small)
+                    if needsAX {
+                        Button(tr("重启 MacQ")) { tool.relaunch() }
+                            .controlSize(.small)
+                    }
                 }
             }
             .padding(.horizontal, 16)
@@ -427,7 +442,7 @@ struct SpeechToTextView: View {
         let selected = model.slug == focusedSlug
         let isCurrent = model.slug == tool.selectedSlug
         let file = tool.file(for: model)
-        let downloaded = tool.isDownloaded(file)
+        let downloaded = file.map { tool.isDownloaded($0) } ?? false
 
         return HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
@@ -470,28 +485,30 @@ struct SpeechToTextView: View {
             }
 
             VStack(alignment: .trailing, spacing: 6) {
-                if downloaded {
-                    HStack(spacing: 8) {
-                        // 只有当前模型带标记，其余不画圆圈
-                        if isCurrent {
-                            Image(systemName: "smallcircle.filled.circle")
-                                .foregroundStyle(Color.accentColor)
-                                .help(tr("当前模型"))
+                if let file {
+                    if downloaded {
+                        HStack(spacing: 8) {
+                            // 只有当前模型带标记，其余不画圆圈
+                            if isCurrent {
+                                Image(systemName: "smallcircle.filled.circle")
+                                    .foregroundStyle(Color.accentColor)
+                                    .help(tr("当前模型"))
+                            }
+                            Text(file.sizeText)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Button {
+                                tool.delete(model)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
+                            .help(tr("删除本地文件"))
                         }
-                        Text(file.sizeText)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Button {
-                            tool.store.delete(file, at: tool.path(for: file))
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                        .help(tr("删除本地文件"))
+                    } else {
+                        downloadControls(model, file: file)
                     }
-                } else {
-                    downloadControls(model, file: file)
                 }
             }
             .frame(width: 168, alignment: .trailing)
@@ -529,7 +546,7 @@ struct SpeechToTextView: View {
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
             .lineLimit(1)
-            Button(tr("取消")) { tool.store.cancel(file) }
+            Button(tr("取消")) { tool.cancelDownload(model) }
                 .buttonStyle(.link)
                 .font(.caption2)
         case .verifying:
@@ -574,12 +591,12 @@ struct SpeechToTextView: View {
 
     /// 已下载的模型（不受搜索/筛选影响，供「当前模型」下拉用）
     private var downloadedModels: [SpeechModel] {
-        tool.catalog.models.filter { tool.isDownloaded(tool.file(for: $0)) }
+        tool.downloadedModels
     }
 
     /// 这个模型是不是「有本地文件或正在下载」（已下载 tab 的口径）
     private func isActive(_ model: SpeechModel) -> Bool {
-        let file = tool.file(for: model)
+        guard let file = tool.file(for: model) else { return false }
         if tool.isDownloaded(file) { return true }
         switch tool.store.state(of: file) {
         case .downloading, .verifying, .failed: return true
@@ -595,7 +612,8 @@ struct SpeechToTextView: View {
     /// 正在下载（含校验中）的数量
     private var downloadingCount: Int {
         tool.catalog.models.filter { model in
-            switch tool.store.state(of: tool.file(for: model)) {
+            guard let file = tool.file(for: model) else { return false }
+            switch tool.store.state(of: file) {
             case .downloading, .verifying: return true
             case .idle, .failed: return false
             }
@@ -628,7 +646,7 @@ struct SpeechToTextView: View {
         case .accuracy:
             list.sort { $0.accuracyScore > $1.accuracyScore }
         case .size:
-            list.sort { $0.defaultFile.sizeBytes < $1.defaultFile.sizeBytes }
+            list.sort { ($0.defaultFile?.sizeBytes ?? Int.max) < ($1.defaultFile?.sizeBytes ?? Int.max) }
         }
         return list
     }

@@ -18,9 +18,11 @@ struct SpeechCatalog: Codable, Sendable {
         }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let catalog = try? decoder.decode(SpeechCatalog.self, from: data) else {
+        guard var catalog = try? decoder.decode(SpeechCatalog.self, from: data) else {
             return SpeechCatalog(models: [], mirrors: [])
         }
+        // 过滤掉异常空文件列表的条目，防止界面和下载器越界
+        catalog.models.removeAll { $0.files.isEmpty }
         return catalog
     }
 }
@@ -74,9 +76,9 @@ struct SpeechModel: Identifiable, Hashable, Codable, Sendable {
         case speedScore, accuracyScore, files, defaultQuant, recommended, recommendedRank
     }
 
-    /// 默认量化版本；清单里没有对应文件时退回第一个
-    var defaultFile: File {
-        files.first { $0.quant == defaultQuant } ?? files[0]
+    /// 默认量化版本；清单里没有对应文件时退回第一个（空列表安全返回 nil）
+    var defaultFile: File? {
+        files.first { $0.quant == defaultQuant } ?? files.first
     }
 
     /// 主下载地址：Hugging Face 固定版本直链
@@ -95,7 +97,9 @@ struct SpeechModel: Identifiable, Hashable, Codable, Sendable {
     }
 
     var languageText: String {
-        if languageCount >= 50 { return "多语言（" + String(languageCount) + "）" }
+        if languageCount >= 50 {
+            return String(format: AppLanguage.localized("多语言（%d）"), languageCount)
+        }
         return languages.prefix(3).joined(separator: " / ")
     }
 }

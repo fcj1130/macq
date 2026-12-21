@@ -35,12 +35,27 @@ enum SpeechScript {
         }
     }
 
+    private static let cjkSpaceRegex = try? NSRegularExpression(
+        pattern: "([\\p{Han}\\p{Hiragana}\\p{Katakana}])\\s+([\\p{Han}\\p{Hiragana}\\p{Katakana}])"
+    )
+
+    private static let punctuationRules: [(NSRegularExpression, String)] = {
+        let specs: [(String, String)] = [
+            ("\\s+([,.!?;:])", "$1"),
+            ("\\s+([，。！？；：、）】」』])", "$1"),
+            ("([，。！？；：、（【「『])\\s+", "$1"),
+        ]
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, template)
+        }
+    }()
+
     /// 中文之间不该有空格（"你好 世界" → "你好世界"），中英之间保留一个
     static func collapseSpacesAroundCJK(_ text: String) -> String {
-        let pattern = "([\\p{Han}\\p{Hiragana}\\p{Katakana}])\\s+([\\p{Han}\\p{Hiragana}\\p{Katakana}])"
+        guard let regex = cjkSpaceRegex else { return text }
         var result = text
-        while let regex = try? NSRegularExpression(pattern: pattern),
-              regex.firstMatch(in: result, range: NSRange(result.startIndex..., in: result)) != nil {
+        while regex.firstMatch(in: result, range: NSRange(result.startIndex..., in: result)) != nil {
             result = regex.stringByReplacingMatches(
                 in: result,
                 range: NSRange(result.startIndex..., in: result),
@@ -53,14 +68,7 @@ enum SpeechScript {
     /// 英文句点/逗号前不留空格，中文标点前后的空格去掉
     static func fixSpacesBeforePunctuation(_ text: String) -> String {
         var result = text
-        let patterns: [(String, String)] = [
-            ("\\s+([,.!?;:])", "$1"),
-            ("\\s+([，。！？；：、）】」』])", "$1"),
-            ("([，。！？；：、（【「『])\\s+", "$1"),
-            ("([（【「『])\\s+", "$1"),
-        ]
-        for (pattern, template) in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+        for (regex, template) in punctuationRules {
             result = regex.stringByReplacingMatches(
                 in: result,
                 range: NSRange(result.startIndex..., in: result),

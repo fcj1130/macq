@@ -39,7 +39,8 @@ enum SpeechChunkedDownload {
         request.timeoutInterval = 30
         request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode)
         else { return nil }
 
         let ranged = http.statusCode == 206
@@ -117,6 +118,7 @@ enum SpeechChunkedDownload {
         }
 
         // 按顺序合并
+        try Task.checkCancellation()
         if FileManager.default.fileExists(atPath: partial.path) {
             try FileManager.default.removeItem(at: partial)
         }
@@ -124,15 +126,19 @@ enum SpeechChunkedDownload {
         let handle = try FileHandle(forWritingTo: partial)
         defer { try? handle.close() }
         for (index, path) in chunkPaths.enumerated() {
+            try Task.checkCancellation()
             let expected = sizeOfChunk(index: index, count: chunkCount, total: total)
             guard fileSize(path) == expected else {
                 throw TransferError.incomplete(chunk: index)
             }
-            let input = try FileHandle(forReadingFrom: path)
-            while let block = try input.read(upToCount: 4 << 20), !block.isEmpty {
-                try handle.write(contentsOf: block)
-            }
-            try input.close()
+            try {
+                let input = try FileHandle(forReadingFrom: path)
+                defer { try? input.close() }
+                while let block = try input.read(upToCount: 4 << 20), !block.isEmpty {
+                    try Task.checkCancellation()
+                    try handle.write(contentsOf: block)
+                }
+            }()
             try? FileManager.default.removeItem(at: path)
         }
     }

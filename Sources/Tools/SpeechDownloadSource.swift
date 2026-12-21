@@ -11,8 +11,8 @@ enum SpeechDownloadSource: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .china: "国内镜像（hf-mirror）"
-        case .official: "官方（huggingface.co）"
+        case .china: AppLanguage.localized("国内镜像（hf-mirror）")
+        case .official: AppLanguage.localized("官方（huggingface.co）")
         }
     }
 

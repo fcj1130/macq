@@ -10,7 +10,7 @@ import TranscribeCpp
 /// 描述的 Hugging Face 仓库 —— 不预置任何模型，用户自己下载、任意切换。
 @MainActor
 @Observable
-final class SpeechToText: ToggleableTool {
+final class SpeechToText: ToggleableTool, PermissionReporting {
     static let shared = SpeechToText()
 
     /// 模型权重存放目录：~/Library/Application Support/macq/models
@@ -46,6 +46,8 @@ final class SpeechToText: ToggleableTool {
     private var cancelTask: Task<Void, Never>?
     /// 模型预热任务
     private var preloadTask: Task<Void, Never>?
+    /// 每次按住说话/关开关自增，拦截迟到的旧识别回调避免覆盖新状态
+    private var talkGeneration = 0
 
     /// 当前阶段，界面用来显示状态
     enum Phase: Equatable {
@@ -53,12 +55,23 @@ final class SpeechToText: ToggleableTool {
         case listening
         case transcribing
         case failed(String)
+
+        var isFailed: Bool {
+            if case .failed = self { return true }
+            return false
+        }
     }
 
     private(set) var phase: Phase = .idle
     /// 上一次识别出的文字（设置页展示，便于确认链路通了）
     private(set) var lastText = ""
     private(set) var lastElapsed: TimeInterval = 0
+    /// 权限状态（可观察，授权切回后自动刷新界面与状态）
+    private(set) var trusted = SystemPermissions.trusted
+    private(set) var listenAccess = SystemPermissions.listenAccess
+    private(set) var micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+    /// 本地模型文件变更计数（下载完成 / 删除文件时递增，驱动界面刷新已下载态）
+    private(set) var localFilesRevision = 0
 
     /// 长按哪个键说话
     var holdKey: SpeechHoldKey {
@@ -85,11 +98,6 @@ final class SpeechToText: ToggleableTool {
         didSet { settings.set(downloadSource.rawValue, "downloadSource") }
     }
 
-    /// 麦克风预热（常驻 450ms 环形缓冲，按下即录）
-    var preroll: Bool {
-        didSet { settings.set(preroll, "preroll"); syncIfIdle() }
-    }
-
     var enabled: Bool {
         didSet {
             settings.set(enabled, "enabled")
@@ -99,12 +107,12 @@ final class SpeechToText: ToggleableTool {
 
     /// 选中的模型（存 slug，清单更新后仍能对上）
     var selectedSlug: String? {
-        didSet { settings.set(selectedSlug, "selectedSlug") }
+        didSet { settings.set(selectedSlug ?? "", "selectedSlug") }
     }
 
     /// 选中的量化版本（同一模型可下多份）
     var selectedQuant: String? {
-        didSet { settings.set(selectedQuant, "selectedQuant") }
+        didSet { settings.set(selectedQuant ?? "", "selectedQuant") }
     }
 
     /// 当前选中的模型记录
@@ -115,6 +123,7 @@ final class SpeechToText: ToggleableTool {
 
     /// 选中模型已下载的文件（nil 表示还没下）
     var selectedFile: SpeechModel.File? {
+        _ = localFilesRevision
         guard let model = selectedModel else { return nil }
         let want = selectedQuant ?? model.defaultQuant
         return model.files.first { $0.quant == want && FileManager.default.fileExists(atPath: path(for: $0).path) }
@@ -150,7 +159,6 @@ final class SpeechToText: ToggleableTool {
         languageCode = language == "auto" ? nil : language
         toSimplified = settings.bool("toSimplified", true)
         autoEnter = settings.bool("autoEnter", false)
-        preroll = settings.bool("preroll", true)
         downloadSource = SpeechDownloadSource(rawValue: settings.string("downloadSource", SpeechDownloadSource.china.rawValue)) ?? .china
 
         // 启动时按已保存的开关状态挂好热键与录音
@@ -164,12 +172,17 @@ final class SpeechToText: ToggleableTool {
 
     /// 这个量化版本是否已经下到本地
     func isDownloaded(_ file: SpeechModel.File) -> Bool {
-        FileManager.default.fileExists(atPath: path(for: file).path)
+        _ = localFilesRevision
+        return FileManager.default.fileExists(atPath: path(for: file).path)
     }
 
     /// 已下载的模型（界面顶部「已下载」区域用）
     var downloadedModels: [SpeechModel] {
-        catalog.models.filter { isDownloaded(file(for: $0)) }
+        _ = localFilesRevision
+        return catalog.models.filter { model in
+            guard let file = file(for: model) else { return false }
+            return isDownloaded(file)
+        }
     }
 
     /// 切换到某个已下载的模型
@@ -181,7 +194,7 @@ final class SpeechToText: ToggleableTool {
 
     /// 设置变化时的联动。录音/识别期间不动麦克风和热键，免得把正在录的音丢掉。
     private func syncIfIdle() {
-        guard phase == .idle else { return }
+        guard phase == .idle || phase.isFailed else { return }
         sync()
     }
 
@@ -207,7 +220,7 @@ final class SpeechToText: ToggleableTool {
     }
 
     /// 该模型要用的权重文件：选中模型沿用已记下的量化，其余一律默认档
-    func file(for model: SpeechModel) -> SpeechModel.File {
+    func file(for model: SpeechModel) -> SpeechModel.File? {
         if model.slug == selectedSlug,
            let quant = selectedQuant,
            let match = model.files.first(where: { $0.quant == quant }) {
@@ -218,35 +231,123 @@ final class SpeechToText: ToggleableTool {
 
     /// 下载模型的权重文件；第一个下好的模型自动成为当前模型
     func download(_ model: SpeechModel) {
-        let file = file(for: model)
+        guard let file = file(for: model) else { return }
         log.info("开始下载 \(model.slug, privacy: .public) / \(file.filename, privacy: .public)")
         store.download(model: model, file: file, mirrors: catalog.mirrors, source: downloadSource, to: path(for: file)) { [weak self] in
             guard let self else { return }
             self.log.info("下载完成 \(model.slug, privacy: .public)")
-            if self.selectedSlug == nil {
+            self.localFilesRevision += 1
+            if self.selectedSlug == nil || self.selectedFile == nil {
                 self.select(model)
             }
-            self.sync()
+            self.syncIfIdle()
+            self.preloadModel()
         }
     }
 
-    /// 总开关变化时的联动：注册热键、准备麦克风
+    /// 取消进行中的下载并清理临时分片
+    func cancelDownload(_ model: SpeechModel) {
+        guard let file = file(for: model) else { return }
+        store.cancel(file, partial: path(for: file).appendingPathExtension("part"))
+    }
+
+    /// 删除模型权重：清理磁盘与分片；若删的是当前使用中的模型，同步卸载 Metal 显存并切到其它已下载模型
+    func delete(_ model: SpeechModel) {
+        guard let file = file(for: model) else { return }
+        let wasCurrent = (selectedSlug == model.slug)
+        store.delete(file, at: path(for: file))
+        localFilesRevision += 1
+
+        if wasCurrent {
+            talkGeneration += 1
+            preloadTask?.cancel()
+            preloadTask = nil
+            stopStreaming()
+            recorder.shutdown()
+            hud.hide()
+            phase = .idle
+            if let fallback = downloadedModels.first {
+                // use() 内部会 preload 新模型，transcriber.load 自带先卸载旧权重，避免并发 unload 误卸新模型
+                use(fallback)
+            } else {
+                selectedSlug = nil
+                selectedQuant = nil
+                preloadTask = Task { [weak self, transcriber] in
+                    guard let self, self.selectedModelURL == nil else { return }
+                    await transcriber.unload()
+                }
+            }
+        }
+    }
+
+    // MARK: - 权限
+
+    func refreshPermission() {
+        let hadMic = micStatus == .authorized
+        trusted = SystemPermissions.trusted
+        listenAccess = SystemPermissions.listenAccess
+        micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        // 仅在已开启且监听未启动，或刚刚补齐麦克风权限时自动补拉，避免识别失败后切窗口回来无故重置状态
+        if enabled, trusted, listenAccess, (!monitor.running || (!hadMic && micStatus == .authorized)) {
+            syncIfIdle()
+        }
+    }
+
+    func requestPermission() {
+        SystemPermissions.request()
+        refreshPermission()
+        syncIfIdle()
+    }
+
+    func openAccessibilitySettings() { SystemPermissions.openAccessibilitySettings() }
+    func openInputMonitoringSettings() { SystemPermissions.openInputMonitoringSettings() }
+    func relaunch() { SystemPermissions.relaunch() }
+
+    var permissionHint: String {
+        if !trusted {
+            return AppLanguage.localized("语音转文字需要「辅助功能」权限以监听长按键并粘贴文字：点「请求授权」→ 系统设置中勾选 MacQ。")
+        }
+        if !listenAccess {
+            return AppLanguage.localized("「辅助功能」已授权，但监听修饰键长按还需要「输入监控」权限（系统设置 › 隐私与安全性 › 输入监控）。")
+        }
+        return AppLanguage.localized("权限已就绪。")
+    }
+
+    var permissionDiagnostic: String {
+        String(format: AppLanguage.localized("辅助功能=%@ · 输入监控=%@"),
+               trusted ? AppLanguage.localized("已授权") : AppLanguage.localized("未授权"),
+               listenAccess ? AppLanguage.localized("已授权") : AppLanguage.localized("未授权"))
+    }
+
+    /// 总开关变化时的联动：注册热键、准备麦克风；关闭时彻底释放流式与大模型显存
     private func sync() {
+        trusted = SystemPermissions.trusted
+        listenAccess = SystemPermissions.listenAccess
+        micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+
         monitor.stop()
         recorder.shutdown()
+        preloadTask?.cancel()
+        preloadTask = nil
+        hud.hide()
+        stopStreaming()
+        talkGeneration += 1
         phase = .idle
 
         guard enabled else {
             log.info("语音转文字已关闭")
+            preloadTask = Task { [weak self, transcriber] in
+                guard let self, !self.enabled else { return }
+                await transcriber.unload()
+            }
             return
         }
-        guard SystemPermissions.trusted, SystemPermissions.listenAccess else {
-            phase = .failed("缺少辅助功能或输入监控权限")
+        guard trusted, listenAccess else {
+            phase = .failed(AppLanguage.localized("缺少辅助功能或输入监控权限"))
             return
         }
 
-        recorder.prerollSeconds = preroll ? 0.45 : 0
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        switch micStatus {
         case .authorized:
             // 引擎按需启动（常驻会一直占用麦克风，菜单栏会亮指示图标）。
             // 这里只确认权限与设备可用性。
@@ -265,12 +366,10 @@ final class SpeechToText: ToggleableTool {
         recorder.onLevel = { [weak self] level in
             Task { @MainActor in self?.hud.level(level) }
         }
-        hud.hide()
-        stopStreaming()
         if monitor.start(holdKey) {
             log.info("长按 \(self.holdKey.rawValue, privacy: .public) 已就绪")
         } else {
-            phase = .failed("键盘监听启动失败")
+            phase = .failed(AppLanguage.localized("键盘监听启动失败"))
         }
         preloadModel()
     }
@@ -280,6 +379,10 @@ final class SpeechToText: ToggleableTool {
     /// ggml 的 Metal residency set 在进程退出时断言 [rsets->data count] == 0，
     /// 加载过模型不显式释放就会在 exit 阶段崩溃（实测）。这里同步等 actor 释放完。
     func releaseEngineBeforeExit() {
+        talkGeneration += 1
+        preloadTask?.cancel()
+        preloadTask = nil
+        monitor.stop()
         stopStreaming()
         recorder.shutdown()
         hud.hide()
@@ -291,35 +394,56 @@ final class SpeechToText: ToggleableTool {
         _ = semaphore.wait(timeout: .now() + 5)
     }
 
-    /// 申请麦克风权限（系统弹窗）
+    /// 申请麦克风权限：未询问时弹系统框，已拒绝/受限时直接打开系统设置对应页
     func requestMicrophone() {
-        Task {
-            let granted = await AVCaptureDevice.requestAccess(for: .audio)
-            await MainActor.run {
-                if granted {
-                    self.sync()
-                } else {
-                    self.phase = .failed("麦克风权限被拒绝")
+        micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch micStatus {
+        case .notDetermined:
+            Task {
+                let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                await MainActor.run {
+                    self.micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+                    if granted {
+                        self.syncIfIdle()
+                    } else {
+                        self.phase = .failed(AppLanguage.localized("麦克风权限被拒绝"))
+                    }
                 }
             }
+        case .denied, .restricted:
+            openMicrophoneSettings()
+        case .authorized:
+            syncIfIdle()
+        @unknown default:
+            openMicrophoneSettings()
+        }
+    }
+
+    func openMicrophoneSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
         }
     }
 
     // MARK: - 按住说话
 
     private func beginTalk() {
+        guard enabled, phase != .listening, phase != .transcribing else { return }
         guard selectedModelURL != nil else {
-            phase = .failed("还没有下载可用的模型")
-            hud.show(.failed("还没有下载可用的模型"), autoHideAfter: 2.5)
+            let message = AppLanguage.localized("还没有下载可用的模型")
+            phase = .failed(message)
+            hud.show(.failed(message), autoHideAfter: 2.5)
             return
         }
+        talkGeneration += 1
         // 先出胶囊再启引擎：创建 AVAudioEngine（含重采样器、装 tap）要几十到几百毫秒，
-        // 先给视觉反馈，按下就有反应（Talvio 的 overlay 也是先行显示）。
+        // 先给视觉反馈，按下就有反应。
         phase = .listening
         hud.show(.listening)
         guard recorder.start() else {
-            phase = .failed("麦克风启动失败")
-            hud.show(.failed("麦克风启动失败"), autoHideAfter: 2.5)
+            let message = AppLanguage.localized("麦克风启动失败")
+            phase = .failed(message)
+            hud.show(.failed(message), autoHideAfter: 2.5)
             return
         }
         startStreaming()
@@ -332,27 +456,35 @@ final class SpeechToText: ToggleableTool {
 
         let (frames, feed) = AsyncStream<[Float]>.makeStream()
         frameFeed = feed
-        // 预热帧先喂：开口前那 450ms 不在实时回调里，不补就会丢字
-        let prerolled = recorder.prerollFrames
-        if !prerolled.isEmpty { feed.yield(prerolled) }
         recorder.onFrame = { samples in feed.yield(samples) }
+        let generation = talkGeneration
 
         feedTask = Task { [weak self] in
             guard let self else { return }
             // 等上一条流真的被取消，否则两条流抢同一份 compute lease
             await self.cancelTask?.value
+            guard self.talkGeneration == generation, !Task.isCancelled else { return }
             do {
                 try await self.transcriber.load(path: url.path)
+                guard self.talkGeneration == generation, !Task.isCancelled else { return }
                 try await self.transcriber.startStream(language: self.languageCode)
+                guard self.talkGeneration == generation, !Task.isCancelled else {
+                    await self.transcriber.cancelStream()
+                    return
+                }
                 self.streamingActive = true
                 for await frame in frames {
-                    if let text = try await self.transcriber.feedStream(frame) {
+                    guard self.talkGeneration == generation, !Task.isCancelled else { break }
+                    if let text = try await self.transcriber.feedStream(frame),
+                       self.talkGeneration == generation {
                         self.hud.liveText(text)
                     }
                 }
             } catch {
                 // 模型不支持流式：静默退回松手后整段识别
-                self.streamingActive = false
+                if self.talkGeneration == generation {
+                    self.streamingActive = false
+                }
                 self.log.info("流式不可用：\(error.localizedDescription, privacy: .public)")
             }
         }
@@ -368,6 +500,7 @@ final class SpeechToText: ToggleableTool {
         // 引擎的 compute lease 不释放，下次 session.run 直接抛 .busy。
         let previous = feedTask
         feedTask = nil
+        previous?.cancel()
         let previousCancel = cancelTask
         cancelTask = Task { [transcriber] in
             await previous?.value
@@ -377,52 +510,62 @@ final class SpeechToText: ToggleableTool {
     }
 
     private func endTalk() {
+        // beginTalk 未成功进入录音态（如未下模型/麦克风失败）时，松手不覆盖原错误提示
+        guard phase == .listening else { return }
+
         frameFeed?.finish()
         frameFeed = nil
         recorder.onFrame = nil
         let pcm = recorder.stop()
-        // 音频已经拿到手，识别不需要麦克风了：立刻停引擎并销毁。
-        // 留着一会儿虽然能省掉下次重建的开销，但会让系统继续认为麦克风被占用，
-        // 菜单栏的麦克风指示图标迟迟不灭。
+        let sampleCount = recorder.liveSampleCount
+        // 音频已经拿到手，识别不需要麦克风了：立刻停引擎并销毁，系统菜单栏麦克风灯立即熄灭。
         defer { recorder.shutdown() }
 
-        // 少于 0.1 秒当误触。必须用实时帧数：pcm 里还含 450ms 预热，
-        // 拿 pcm.count 判的话「一按就松」永远算够长，会把环境音送去识别。
-        guard recorder.liveSampleCount > 1_600 else {
+        // 少于 0.1 秒当误触：推进 generation 并显式 stopStreaming() 释放引擎 compute lease，防止下次 .busy
+        guard sampleCount > 1_600 else {
+            talkGeneration += 1
+            stopStreaming()
             phase = .idle
-            hud.show(.failed("太短了，再说一次"), autoHideAfter: 1.6)
+            hud.show(.failed(AppLanguage.localized("太短了，再说一次")), autoHideAfter: 1.6)
             return
         }
+        let generation = talkGeneration
         phase = .transcribing
         hud.show(.transcribing)
-        Task { await finishTalk(pcm) }
+        Task { await finishTalk(pcm, generation: generation) }
     }
 
     /// 松手后：优先用流式的最终文本，拿不到再整段重跑一次
-    private func finishTalk(_ pcm: [Float]) async {
+    private func finishTalk(_ pcm: [Float], generation: Int) async {
         // 等喂帧的任务把队列收干净，否则会和 finalize 抢模型锁
         await feedTask?.value
         feedTask = nil
+        guard enabled, talkGeneration == generation else {
+            await transcriber.cancelStream()
+            return
+        }
 
         var text = ""
         if streamingActive {
             text = (try? await transcriber.finishStream()) ?? ""
             streamingActive = false
         }
+        guard enabled, talkGeneration == generation else { return }
         if !text.isEmpty {
-            deliver(text)
+            deliver(text, generation: generation)
             return
         }
-        await transcribe(pcm)
+        await transcribe(pcm, generation: generation)
     }
 
     /// 统一出口：整理文本 → 粘贴 → 胶囊提示
-    private func deliver(_ raw: String) {
+    private func deliver(_ raw: String, generation: Int) {
+        guard enabled, talkGeneration == generation else { return }
         let text = SpeechScript.normalize(raw, toSimplified: toSimplified)
         lastText = text
         phase = .idle
         guard !text.isEmpty else {
-            hud.show(.failed("没听清"), autoHideAfter: 1.6)
+            hud.show(.failed(AppLanguage.localized("没听清")), autoHideAfter: 1.6)
             return
         }
         SpeechTextInjector.insert(text, autoEnter: autoEnter)
@@ -431,20 +574,26 @@ final class SpeechToText: ToggleableTool {
         hud.show(.done, autoHideAfter: 0.32)
     }
 
-    private func transcribe(_ pcm: [Float]) async {
+    private func transcribe(_ pcm: [Float], generation: Int) async {
+        guard enabled, talkGeneration == generation else { return }
         guard let url = selectedModelURL else {
-            phase = .failed("模型文件不见了")
+            phase = .failed(AppLanguage.localized("模型文件不见了"))
+            hud.show(.failed(AppLanguage.localized("模型文件不见了")), autoHideAfter: 2.5)
             return
         }
         do {
             try await transcriber.load(path: url.path)
+            guard enabled, talkGeneration == generation else { return }
             let result = try await transcriber.transcribe(pcm, language: languageCode)
+            guard enabled, talkGeneration == generation else { return }
             lastElapsed = result.elapsed
-            deliver(result.text)
+            deliver(result.text, generation: generation)
             log.info("识别完成 \(pcm.count / 16, privacy: .public)ms → \(String(format: "%.2f", result.elapsed), privacy: .public)s：\(result.text, privacy: .public)")
         } catch {
-            phase = .failed(Self.describe(error))
-            hud.show(.failed(Self.describe(error)), autoHideAfter: 3)
+            guard enabled, talkGeneration == generation else { return }
+            let message = Self.describe(error)
+            phase = .failed(message)
+            hud.show(.failed(message), autoHideAfter: 3)
             log.error("识别失败：\(error.localizedDescription, privacy: .public)")
         }
     }

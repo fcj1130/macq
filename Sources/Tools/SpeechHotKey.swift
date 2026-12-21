@@ -19,13 +19,17 @@ enum SpeechHoldKey: String, Codable, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .fn: "长按 fn"
-        case .option: "长按 ⌥"
-        case .command: "长按 ⌘"
-        case .control: "长按 ⌃"
-        case .shift: "长按 ⇧"
+        case .fn: AppLanguage.localized("长按 fn")
+        case .option: AppLanguage.localized("长按 ⌥")
+        case .command: AppLanguage.localized("长按 ⌘")
+        case .control: AppLanguage.localized("长按 ⌃")
+        case .shift: AppLanguage.localized("长按 ⇧")
         }
     }
+
+    static let trackedModifiers: CGEventFlags = [
+        .maskSecondaryFn, .maskAlternate, .maskCommand, .maskControl, .maskShift,
+    ]
 
     var flag: CGEventFlags {
         switch self {
@@ -42,15 +46,25 @@ enum SpeechHoldKey: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// 「按住说话」的全局监听：.listenOnly，只观察修饰键，不改写、不吞事件。
+/// 「按住说话」的全局监听：.listenOnly，只观察修饰键与按键，不改写、不吞事件。
 ///
-/// 修饰键不产生 keyDown，只能靠 flagsChanged —— 需要辅助功能 + 输入监控权限。
+/// 修饰键不产生 keyDown，靠 flagsChanged 捕获按下/松开；同时监听 keyDown 排除组合键
+/// （如 ⌘C / ⇧A），并延迟 holdDelay（默认 200ms）才正式触发，防止日常快捷键误弹录音。
 @MainActor
 final class SpeechHoldKeyMonitor {
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
+    private nonisolated(unsafe) var tap: CFMachPort?
+    private nonisolated(unsafe) var source: CFRunLoopSource?
     private var key: SpeechHoldKey?
-    private var held = false
+    /// 目标修饰键物理上是否处于按下状态
+    private var physicallyDown = false
+    /// 是否已经越过防误触延迟、对外触发了 onPress
+    private var active = false
+    /// 本次按下期间是否被其它按键/其它修饰键污染（构成组合键），直到完全松手才复位
+    private var tainted = false
+    private var pendingWork: DispatchWorkItem?
+
+    /// 防误触延迟（秒）：单点修饰键或组合键通常在 200ms 内结束或按下普通键
+    var holdDelay: TimeInterval = 0.20
 
     var onPress: (() -> Void)?
     var onRelease: (() -> Void)?
@@ -58,13 +72,20 @@ final class SpeechHoldKeyMonitor {
     private(set) var running = false
     private let log = Logger(subsystem: "com.mymy.macq", category: "SpeechHoldKey")
 
+    deinit {
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap { CFMachPortInvalidate(tap) }
+    }
+
     @discardableResult
     func start(_ key: SpeechHoldKey) -> Bool {
         stop()
         self.key = key
-        held = false
+        resetState()
 
         let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
+            | CGEventMask(1 << CGEventType.keyDown.rawValue)
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -79,8 +100,12 @@ final class SpeechHoldKeyMonitor {
                     MainActor.assumeIsolated { monitor.reenable() }
                     return Unmanaged.passUnretained(event)
                 }
-                let flags = event.flags
-                MainActor.assumeIsolated { monitor.handle(flags: flags) }
+                if type == .keyDown {
+                    MainActor.assumeIsolated { monitor.handleKeyDown() }
+                } else if type == .flagsChanged {
+                    let flags = event.flags
+                    MainActor.assumeIsolated { monitor.handle(flags: flags) }
+                }
                 return Unmanaged.passUnretained(event)
             },
             userInfo: Unmanaged.passUnretained(self).toOpaque()
@@ -106,7 +131,22 @@ final class SpeechHoldKeyMonitor {
         source = nil
         key = nil
         running = false
-        held = false
+        resetState()
+    }
+
+    /// 供探针在无事件 tap 权限时测试防误触状态机
+    func configureForProbe(_ key: SpeechHoldKey, holdDelay: TimeInterval) {
+        self.key = key
+        self.holdDelay = holdDelay
+        resetState()
+    }
+
+    private func resetState() {
+        pendingWork?.cancel()
+        pendingWork = nil
+        physicallyDown = false
+        active = false
+        tainted = false
     }
 
     private func reenable() {
@@ -115,16 +155,64 @@ final class SpeechHoldKeyMonitor {
         log.info("事件监听被系统暂停，已重新启用")
     }
 
-    /// 只关心目标键的按下/松开两个沿，中间状态忽略
-    private func handle(flags: CGEventFlags) {
+    /// 按下任意普通键时：若目标修饰键还在等待防误触延迟，立刻取消（说明是 ⌘C / ⇧A 等组合键）
+    func handleKeyDown() {
+        guard physicallyDown, !active else { return }
+        tainted = true
+        pendingWork?.cancel()
+        pendingWork = nil
+    }
+
+    /// 只关心目标键的按下/松开；按下其它修饰键或 200ms 内松手一律静默忽略。
+    func handle(flags: CGEventFlags) {
         guard let key else { return }
         let down = key.isDown(flags)
-        guard down != held else { return }
-        held = down
+        let otherModifiers = flags.intersection(SpeechHoldKey.trackedModifiers.subtracting(key.flag))
+        let hasOtherModifiers = !otherModifiers.isEmpty
+
         if down {
-            onPress?()
+            if hasOtherModifiers, !active {
+                // 组合修饰键（如 ⌘⇧ / ⌥⌘）：标记污染并取消待触发
+                physicallyDown = true
+                tainted = true
+                pendingWork?.cancel()
+                pendingWork = nil
+                return
+            }
+            guard !physicallyDown else { return }
+            physicallyDown = true
+            tainted = false
+            scheduleActivation()
         } else {
-            onRelease?()
+            guard physicallyDown else { return }
+            physicallyDown = false
+            tainted = false
+            pendingWork?.cancel()
+            pendingWork = nil
+            if active {
+                active = false
+                onRelease?()
+            }
         }
+    }
+
+    private func scheduleActivation() {
+        pendingWork?.cancel()
+        if holdDelay <= 0 {
+            guard physicallyDown, !tainted, !active else { return }
+            active = true
+            onPress?()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.physicallyDown, !self.tainted, !self.active else { return }
+                self.pendingWork = nil
+                self.active = true
+                self.onPress?()
+            }
+        }
+        pendingWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + holdDelay, execute: work)
     }
 }

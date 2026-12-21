@@ -60,40 +60,53 @@ final class SpeechModelStore {
 
         download.task = Task { [weak self] in
             do {
-                try await self?.fetch(model: model, file: file, mirrors: mirrors, source: source, to: destination)
-                guard let self else { return }
+                try await self?.fetch(model: model, file: file, mirrors: mirrors, source: source, to: destination, owner: download)
+                guard let self, self.running[name] === download else { return }
                 self.states[name] = .idle
+                self.bytes[name] = 0
                 self.speeds[name] = 0
                 self.samples[name] = nil
                 self.running[name] = nil
                 completion?()
             } catch is CancellationError {
-                guard let self else { return }
-                try? FileManager.default.removeItem(at: destination.appendingPathExtension("part"))
-                SpeechChunkedDownload.cleanup(partial: destination.appendingPathExtension("part"))
+                guard let self, self.running[name] === download else { return }
+                let partial = destination.appendingPathExtension("part")
+                try? FileManager.default.removeItem(at: partial)
+                SpeechChunkedDownload.cleanup(partial: partial)
                 self.states[name] = .idle
+                self.bytes[name] = 0
+                self.speeds[name] = 0
+                self.samples[name] = nil
                 self.running[name] = nil
             } catch {
-                guard let self else { return }
+                guard let self, self.running[name] === download else { return }
                 self.states[name] = .failed(Self.describe(error))
+                self.speeds[name] = 0
+                self.samples[name] = nil
                 self.running[name] = nil
             }
         }
     }
 
-    func cancel(_ file: SpeechModel.File) {
-        running[file.filename]?.cancel()
-        running[file.filename] = nil
-        states[file.filename] = .idle
-        speeds[file.filename] = 0
-        samples[file.filename] = nil
+    func cancel(_ file: SpeechModel.File, partial: URL? = nil) {
+        let name = file.filename
+        running[name]?.cancel()
+        running[name] = nil
+        if let partial {
+            try? FileManager.default.removeItem(at: partial)
+            SpeechChunkedDownload.cleanup(partial: partial)
+        }
+        states[name] = .idle
+        bytes[name] = 0
+        speeds[name] = 0
+        samples[name] = nil
     }
 
-    /// 删除已下载的权重（可重新下载，不弹二次确认）
+    /// 删除已下载的权重与所有残留临时分片（可重新下载，不弹二次确认）
     func delete(_ file: SpeechModel.File, at destination: URL) {
-        cancel(file)
+        let partial = destination.appendingPathExtension("part")
+        cancel(file, partial: partial)
         try? FileManager.default.removeItem(at: destination)
-        try? FileManager.default.removeItem(at: destination.appendingPathExtension("part"))
         states[file.filename] = .idle
     }
 
@@ -115,7 +128,8 @@ final class SpeechModelStore {
         file: SpeechModel.File,
         mirrors: [String],
         source: SpeechDownloadSource,
-        to destination: URL
+        to destination: URL,
+        owner: Download
     ) async throws {
         var candidates: [URL] = []
         // 国内镜像优先：hf-mirror.com 与官方同一套路径规则（id/resolve/revision/文件名）
@@ -129,11 +143,12 @@ final class SpeechModelStore {
         }
 
         // 每个地址试两种走法：先直连（国内镜像直连快 20 倍），再退回系统代理（翻墙场景）
-        var lastError: Error = TranscribeError.invalidArgument("没有可用的下载地址")
+        var lastError: Error = TranscribeError.invalidArgument(AppLanguage.localized("没有可用的下载地址"))
         for url in candidates {
             for bypassProxy in [true, false] {
+                try Task.checkCancellation()
                 do {
-                    try await transfer(file: file, from: url, to: destination, bypassProxy: bypassProxy)
+                    try await transfer(file: file, from: url, to: destination, bypassProxy: bypassProxy, owner: owner)
                     return
                 } catch is CancellationError {
                     throw CancellationError()
@@ -145,7 +160,13 @@ final class SpeechModelStore {
         throw lastError
     }
 
-    private func transfer(file: SpeechModel.File, from url: URL, to destination: URL, bypassProxy: Bool) async throws {
+    private func transfer(
+        file: SpeechModel.File,
+        from url: URL,
+        to destination: URL,
+        bypassProxy: Bool,
+        owner: Download
+    ) async throws {
         let name = file.filename
         let partial = destination.appendingPathExtension("part")
 
@@ -162,22 +183,21 @@ final class SpeechModelStore {
            Int64(file.sizeBytes) >= SpeechChunkedDownload.minBytes,
            let probe = await SpeechChunkedDownload.probe(url, session: parallelSession),
            probe.ranged, probe.total > 0 {
-            do {
-                try await SpeechChunkedDownload.run(
-                    url: url, partial: partial, total: probe.total, session: parallelSession
-                ) { [weak self] written, total in
-                    Task { @MainActor in
-                        self?.recordProgress(name: name, fraction: Double(written) / Double(max(total, 1)), written: written)
-                    }
+            // 保留已完成的 .chunkN 以便换源或重试时断点续传；仅在取消或校验失败时清分片
+            try await SpeechChunkedDownload.run(
+                url: url, partial: partial, total: probe.total, session: parallelSession
+            ) { [weak self] written, total in
+                Task { @MainActor in
+                    guard let self, self.running[name] === owner else { return }
+                    self.recordProgress(name: name, fraction: Double(written) / Double(max(total, 1)), written: written)
                 }
-            } catch {
-                SpeechChunkedDownload.cleanup(partial: partial)
-                throw error
             }
+            guard running[name] === owner else { throw CancellationError() }
             states[name] = .verifying
             speeds[name] = 0
             samples[name] = nil
             try await Self.verifySHA256(of: partial, expected: file.sha256)
+            SpeechChunkedDownload.cleanup(partial: partial)
             if FileManager.default.fileExists(atPath: destination.path) {
                 try FileManager.default.removeItem(at: destination)
             }
@@ -204,10 +224,11 @@ final class SpeechModelStore {
             totalBytes: Int64(file.sizeBytes)
         ) { [weak self] fraction, written in
             Task { @MainActor in
-                self?.recordProgress(name: name, fraction: fraction, written: written)
+                guard let self, self.running[name] === owner else { return }
+                self.recordProgress(name: name, fraction: fraction, written: written)
             }
         }
-        running[name]?.transfer = delegate
+        owner.transfer = delegate
 
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
@@ -229,6 +250,7 @@ final class SpeechModelStore {
             delegate.cancel()
         }
 
+        guard running[name] === owner else { throw CancellationError() }
         states[name] = .verifying
         speeds[name] = 0
         samples[name] = nil
@@ -267,6 +289,7 @@ final class SpeechModelStore {
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
             while let chunk = try handle.read(upToCount: 8 << 20), !chunk.isEmpty {
+                try Task.checkCancellation()
                 hasher.update(data: chunk)
             }
             return hasher.finalize().map { String(format: "%02x", $0) }.joined()
@@ -274,18 +297,19 @@ final class SpeechModelStore {
 
         if digest.caseInsensitiveCompare(expected) != .orderedSame {
             try? FileManager.default.removeItem(at: url)
-            throw TranscribeError.invalidArgument("校验失败，文件已删除")
+            SpeechChunkedDownload.cleanup(partial: url)
+            throw TranscribeError.invalidArgument(AppLanguage.localized("校验失败，文件已删除"))
         }
     }
 
     private static func describe(_ error: Error) -> String {
         if let error = error as? TranscribeError, case .invalidArgument(let text) = error { return text }
         let ns = error as NSError
-        if ns.code == NSURLErrorCancelled { return "已取消" }
+        if ns.code == NSURLErrorCancelled { return AppLanguage.localized("已取消") }
         switch ns.code {
-        case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost: return "网络断开"
-        case NSURLErrorTimedOut: return "连接超时"
-        case NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost: return "连不上服务器"
+        case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost: return AppLanguage.localized("网络断开")
+        case NSURLErrorTimedOut: return AppLanguage.localized("连接超时")
+        case NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost: return AppLanguage.localized("连不上服务器")
         default: return ns.localizedDescription
         }
     }
@@ -345,10 +369,12 @@ final class TransferDelegate: NSObject, URLSessionDownloadDelegate, @unchecked S
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        // 仅在服务器真正返回 206 Partial Content 时才把 existing 计入已下载字节，防 200 重传时进度偏大
+        let baseOffset: Int64 = (appending && (downloadTask.response as? HTTPURLResponse)?.statusCode == 206) ? existing : 0
         // 服务器可能不给长度（透传时为 -1），用清单体积兜底
-        let total = totalBytes > 0 ? totalBytes : totalBytesWritten + existing
+        let total = totalBytes > 0 ? totalBytes : totalBytesWritten + baseOffset
         guard total > 0 else { return }
-        let written = existing + totalBytesWritten
+        let written = baseOffset + totalBytesWritten
         let fraction = min(1, max(0, Double(written) / Double(total)))
         onProgress(fraction, written)
     }
@@ -359,11 +385,13 @@ final class TransferDelegate: NSObject, URLSessionDownloadDelegate, @unchecked S
         didFinishDownloadingTo location: URL
     ) {
         do {
-            if let http = downloadTask.response as? HTTPURLResponse,
-               !(200...299).contains(http.statusCode) {
+            let http = downloadTask.response as? HTTPURLResponse
+            if let http, !(200...299).contains(http.statusCode) {
                 throw TranscribeError.invalidArgument("HTTP " + String(http.statusCode))
             }
-            try Self.merge(temp: location, into: partial, appending: appending)
+            // 仅在服务器真正返回 206 Partial Content 时才追加；返回 200 整文件时直接覆盖，防文件翻倍
+            let shouldAppend = appending && (http?.statusCode == 206)
+            try Self.merge(temp: location, into: partial, appending: shouldAppend)
             resume(returning: nil)
         } catch {
             resume(returning: error)

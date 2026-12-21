@@ -65,9 +65,10 @@ final class SpeechHud {
     }
 
     private func present() {
+        guard let screen = screenForHud() else { return }
         let panel = panel ?? makePanel()
         self.panel = panel
-        panel.setFrame(frame(on: screenForHud()), display: true)
+        panel.setFrame(frame(on: screen), display: true)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
     }
@@ -88,14 +89,19 @@ final class SpeechHud {
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.contentView = NSHostingView(rootView: SpeechHudView(model: model))
+        panel.contentView = NSHostingView(
+            rootView: SpeechHudView(model: model)
+                .environment(\.locale, Locale(identifier: AppLanguage.stored.localeIdentifier))
+        )
         return panel
     }
 
-    /// 跟随鼠标所在屏幕，贴底部居中
-    private func screenForHud() -> NSScreen {
+    /// 跟随鼠标所在屏幕，贴底部居中（合盖或无屏时安全返回 nil）
+    private func screenForHud() -> NSScreen? {
         let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
+        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
     }
 
     private func frame(on screen: NSScreen) -> NSRect {
@@ -146,9 +152,9 @@ struct SpeechHudView: View {
     private var label: String {
         switch model.mode {
         case .hidden: ""
-        case .listening: "正在聆听"
-        case .transcribing: "识别中…"
-        case .done: "已输入"
+        case .listening: AppLanguage.localized("正在聆听")
+        case .transcribing: AppLanguage.localized("识别中…")
+        case .done: AppLanguage.localized("已输入")
         case .failed(let message): message
         }
     }

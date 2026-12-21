@@ -48,6 +48,7 @@ actor SpeechTranscriber {
     func startStream(language: String? = nil) throws {
         guard let session else { throw TranscribeError.invalidArgument("模型还没加载") }
         stream?.reset()
+        stream = nil
         var options = RunOptions()
         options.language = language
         stream = try session.stream(options)

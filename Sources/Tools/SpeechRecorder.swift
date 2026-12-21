@@ -3,8 +3,7 @@ import OSLog
 
 /// 麦克风录音：16kHz 单声道 float32（transcribe.cpp 要求的格式）。
 ///
-/// 预热开启时引擎常驻，维护 450ms 环形缓冲，按下热键就能把开口前的音节一起送进去；
-/// 关闭预热则按下才启动引擎（系统麦克风指示灯只在说话时亮）。
+/// 按需启停引擎：按下热键才启动麦克风、松开立刻销毁，系统菜单栏麦克风指示灯只在说话时亮。
 ///
 /// 不标 @MainActor：音频回调在专用线程上，靠内部锁保护状态；对外接口都从主线程调用。
 final class SpeechRecorder: @unchecked Sendable {
@@ -26,23 +25,18 @@ final class SpeechRecorder: @unchecked Sendable {
     )!
 
     private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
 
     /// 缓冲与录音状态用一把锁
     private let lock = NSLock()
-    private var preroll: [Float] = []
     private var captured: [Float] = []
     private var recording = false
-    /// 本次录音并入的预热帧（流式识别要先喂这段，否则丢开口前的音节）
-    private var mergedPreroll: [Float] = []
-    /// 本次录音的实时帧数（不含预热），用来判「按一下就松手」的误触
+    /// 本次录音的实时帧数，用来判「按一下就松手」的误触
     private var liveSamples = 0
 
     /// 重采样器在音频线程用，单独一把锁
     private let converterLock = NSLock()
     private var converter: AVAudioConverter?
-
-    /// 预热保留的时长（秒）
-    var prerollSeconds: Double = 0.45
 
     /// 回调在锁内读写：音频线程每 20ms 读一次，主线程松手时会把它置 nil。
     /// 裸读可回收的闭包属性会让引用计数与对象释放产生竞争。
@@ -67,6 +61,10 @@ final class SpeechRecorder: @unchecked Sendable {
 
     private let log = Logger(subsystem: "com.mymy.macq", category: "SpeechRecorder")
 
+    deinit {
+        stopEngine()
+    }
+
     /// 检查麦克风权限。注意这里**不启动引擎**：
     /// 引擎常驻等于一直占用麦克风，macOS 会在菜单栏常亮一个麦克风指示图标。
     @discardableResult
@@ -76,32 +74,25 @@ final class SpeechRecorder: @unchecked Sendable {
         return true
     }
 
-    /// 上次 start() 并入的预热帧
-    var prerollFrames: [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        return mergedPreroll
-    }
-
-    /// 本次录音的实时帧数（不含预热）
+    /// 本次录音的实时帧数
     var liveSampleCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return liveSamples
     }
 
-    /// 停止预热（关闭工具时调用，释放麦克风）
+    /// 停止并释放麦克风
     func shutdown() {
         stopEngine()
         state = .stopped
     }
 
-    /// 按下热键：开始收集，并把预热缓冲接到最前面
+    /// 按下热键：启动引擎并开始收集
     @discardableResult
     func start() -> Bool {
         if engine == nil {
             guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-                state = .failed("没有麦克风权限")
+                state = .failed(AppLanguage.localized("没有麦克风权限"))
                 return false
             }
             do {
@@ -113,9 +104,9 @@ final class SpeechRecorder: @unchecked Sendable {
         }
 
         lock.lock()
-        mergedPreroll = prerollSeconds > 0 ? preroll : []
-        captured = mergedPreroll
+        captured = []
         liveSamples = 0
+        latestLevel = 0
         recording = true
         lock.unlock()
         startLevelTicker()
@@ -155,7 +146,34 @@ final class SpeechRecorder: @unchecked Sendable {
         engine.prepare()
         try engine.start()
         self.engine = engine
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleConfigurationChange()
+        }
         log.info("录音引擎已启动，输入 \(format.sampleRate, privacy: .public)Hz")
+    }
+
+    /// 录音期间切换麦克风/蓝牙耳机时自动重建输入 tap 与重采样器，避免静音或格式不匹配
+    private func handleConfigurationChange() {
+        guard state == .recording else { return }
+        log.info("检测到音频输入配置变更，重建录音引擎")
+        if let old = engine {
+            if let configObserver {
+                NotificationCenter.default.removeObserver(configObserver)
+                self.configObserver = nil
+            }
+            old.inputNode.removeTap(onBus: 0)
+            old.stop()
+            engine = nil
+        }
+        do {
+            try startEngine()
+        } catch {
+            log.error("重建录音引擎失败：\(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// 主线程 20Hz 把最新音量推给 onLevel。音频线程只写 latestLevel。
@@ -165,8 +183,9 @@ final class SpeechRecorder: @unchecked Sendable {
             guard let self else { return }
             self.lock.lock()
             let value = self.latestLevel
+            let sink = self.levelSink
             self.lock.unlock()
-            self.levelSink?(value)
+            sink?(value)
         }
         RunLoop.main.add(timer, forMode: .common)
         levelTimer = timer
@@ -179,6 +198,10 @@ final class SpeechRecorder: @unchecked Sendable {
 
     private func stopEngine() {
         stopLevelTicker()
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -190,30 +213,22 @@ final class SpeechRecorder: @unchecked Sendable {
         lock.lock()
         recording = false
         captured = []
-        preroll = []
-        mergedPreroll = []
         liveSamples = 0
+        latestLevel = 0
         lock.unlock()
     }
 
-    /// 音频线程回调：重采样到 16k 单声道，录音时累积、空闲时更新预热环
+    /// 音频线程回调：重采样到 16k 单声道并累积
     private func consume(_ buffer: AVAudioPCMBuffer) {
         let samples = convert(buffer)
         guard !samples.isEmpty else { return }
-        let limit = Int(16_000 * prerollSeconds)
         lock.lock()
         let isRecording = recording
         // 在锁里取引用：值语义上等价于 retain 一次，主线程随后置 nil 也不会把它释放掉
         let frameSink = self.frameSink
-        if recording {
+        if isRecording {
             captured.append(contentsOf: samples)
             liveSamples += samples.count
-        }
-        if prerollSeconds > 0 {
-            preroll.append(contentsOf: samples)
-            if preroll.count > limit {
-                preroll.removeFirst(preroll.count - limit)
-            }
         }
         lock.unlock()
 
