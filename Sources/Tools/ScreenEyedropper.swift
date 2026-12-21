@@ -120,16 +120,32 @@ final class ScreenEyedropper {
         return _cgWindowListCreateImage(rect, .optionOnScreenBelowWindow, windowID, kWindowImageBestResolution)
     }
 
-    /// 读 CGImage 正中心像素（BGRA，CGWindowListCreateImage 的常见格式）
+    /// 读 CGImage 正中心像素并归一化到 sRGB（自动兼容 Display P3 / BGRA / RGBA / 16-bit HDR）
     nonisolated static func centerPixel(_ image: CGImage) -> NSColor? {
-        guard let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return nil }
-        let bpp = max(image.bitsPerPixel / 8, 4)
-        let i = (image.height / 2) * image.bytesPerRow + (image.width / 2) * bpp
-        guard i + 2 < CFDataGetLength(data) else { return nil }
-        return NSColor(srgbRed: CGFloat(bytes[i + 2]) / 255,
-                       green: CGFloat(bytes[i + 1]) / 255,
-                       blue: CGFloat(bytes[i]) / 255,
-                       alpha: 1)
+        guard image.width > 0, image.height > 0 else { return nil }
+        let cx = image.width / 2
+        let cy = image.height / 2
+        guard let pixelImage = image.cropping(to: CGRect(x: cx, y: cy, width: 1, height: 1)),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+        else { return nil }
+        var rgba: [UInt8] = [0, 0, 0, 0]
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+        ctx.draw(pixelImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return NSColor(
+            srgbRed: CGFloat(rgba[0]) / 255,
+            green: CGFloat(rgba[1]) / 255,
+            blue: CGFloat(rgba[2]) / 255,
+            alpha: 1
+        )
     }
 }
 
@@ -208,7 +224,6 @@ final class LoupeMagnifier: NSWindow {
         lastImage = img
         loupe.contents = img
         if let c = ScreenEyedropper.centerPixel(img) { loupe.setPreview(c) }
-        invalidateShadow()
     }
 
     /// 十字准星交点 = 当前画面正中心像素

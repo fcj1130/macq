@@ -48,7 +48,7 @@ final class NotepadStore {
     @ObservationIgnored var onChange: (() -> Void)?
 
     private let settings: ToolSettings
-    private var timer: Timer?
+    @ObservationIgnored private nonisolated(unsafe) var timer: Timer?
 
     init(settings: ToolSettings) {
         self.settings = settings
@@ -64,6 +64,10 @@ final class NotepadStore {
         }
         RunLoop.main.add(t, forMode: .common)   // 面板拖动 / 菜单跟踪时也要走
         timer = t
+    }
+
+    deinit {
+        timer?.invalidate()
     }
 
     @discardableResult
@@ -129,18 +133,18 @@ final class NotepadStore {
     }
 
     /// 按当前时间重算到点集合（定时器调；探针也直接调，不必等定时器）
-    func refreshDue() {
+    func refreshDue(notify: Bool = true) {
         let fresh = Set(notes.filter(\.isOverdue).map(\.id))
         guard fresh != dueIDs else { return }
         dueIDs = fresh
-        onChange?()
+        if notify { onChange?() }
     }
 
     private func save() {
         if let data = try? JSONEncoder().encode(notes) {
             settings.set(data, "notes")
         }
-        refreshDue()
-        onChange?()   // 内容改了便签也要跟着刷新
+        refreshDue(notify: false)
+        onChange?()   // 内容与到点状态合并通知一次，避免便签重复刷新
     }
 }

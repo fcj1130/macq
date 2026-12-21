@@ -100,21 +100,23 @@ enum DevToolboxCore {
         public static func generate(_ c: PasswordConfig, rng: inout some RandomNumberGenerator) -> [String] {
             let len = min(max(c.length, 4), 128)
             let n = min(max(c.count, 1), 100)
-            var pools: [String] = []
-            if c.digits { pools.append(String(digitPool.sorted())) }
-            if c.lowercase { pools.append(String(lowerPool.sorted())) }
-            if c.uppercase { pools.append(String(upperPool.sorted())) }
-            if c.special { pools.append(specialPool(c)) }
-            let all = pools.joined()
+            var pools: [[Character]] = []
+            if c.digits { pools.append(Array(digitPool.sorted())) }
+            if c.lowercase { pools.append(Array(lowerPool.sorted())) }
+            if c.uppercase { pools.append(Array(upperPool.sorted())) }
+            if c.special {
+                let sp = Array(specialPool(c))
+                if !sp.isEmpty { pools.append(sp) }
+            }
+            let all = pools.flatMap { $0 }
             guard !all.isEmpty, len >= pools.count else { return [] }
-            func pick(_ s: String) -> Character {
-                let a = Array(s)
-                return a[Int(rng.next() % UInt64(a.count))]
+            func pick(_ chars: [Character]) -> Character {
+                chars[Int(rng.next() % UInt64(chars.count))]
             }
             var out: [String] = []
             for _ in 0..<n {
                 var chars = pools.map(pick)              // 每类至少一个
-                while chars.count < len { chars.append(pick(String(all))) }
+                while chars.count < len { chars.append(pick(all)) }
                 for i in stride(from: chars.count - 1, to: 0, by: -1) {
                     let j = Int(rng.next() % UInt64(i + 1))
                     chars.swapAt(i, j)
@@ -127,17 +129,17 @@ enum DevToolboxCore {
 
     // MARK: - JSON
 
-    /// 美化（缩进排版 + 键排序）。输入不是合法 JSON 时返回 nil，错误文案由调用方展示。
+    /// 美化（缩进排版 + 键排序，不转义 /）。输入不是合法 JSON 时返回 nil，错误文案由调用方展示。
     static func jsonPretty(_ input: String) -> String? {
         guard let object = try? JSONSerialization.jsonObject(with: Data(input.utf8), options: [.fragmentsAllowed]) else { return nil }
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed]) else { return nil }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed, .withoutEscapingSlashes]) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
-    /// 压缩成单行
+    /// 压缩成单行（不转义 /）
     static func jsonMinify(_ input: String) -> String? {
         guard let object = try? JSONSerialization.jsonObject(with: Data(input.utf8), options: [.fragmentsAllowed]) else { return nil }
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .fragmentsAllowed]) else { return nil }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .fragmentsAllowed, .withoutEscapingSlashes]) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
@@ -249,6 +251,7 @@ enum DevToolboxCore {
             }
         }
         let lines = keys.compactMap { merged[$0] }.map { "    \(jsonQuote($0.name)): \(jsonQuote($0.value))" }
+        guard !lines.isEmpty else { return "{}" }
         return "{\n" + lines.joined(separator: ",\n") + "\n}"
     }
 
@@ -256,6 +259,7 @@ enum DevToolboxCore {
     /// 输出是合法 JSON 数组，也能直接贴进 PHP 当 CURLOPT_HTTPHEADER 用。
     static func headersToLines(_ input: String) -> String? {
         guard let pairs = parseHeaders(input)?.filter({ !isExcludedHeader($0.name) }) else { return nil }
+        guard !pairs.isEmpty else { return "[]" }
         let lines = pairs.map { "    " + jsonQuote("\($0.name): \($0.value)") }
         return "[\n" + lines.joined(separator: ",\n") + "\n]"
     }
@@ -307,9 +311,9 @@ enum DevToolboxCore {
     }
 
     static func base64Decode(_ input: String) -> String? {
-        // 宽松模式：证书/密钥里常见的 MIME 折行（内部换行）默认解码会直接失败
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = Data(base64Encoded: text, options: .ignoreUnknownCharacters) else { return nil }
+        // 仅去除空白与换行（兼容证书/密钥里常见的 MIME 折行），仍严格拒绝非 Base64 乱码字符
+        let cleaned = String(input.filter { !$0.isWhitespace })
+        guard !cleaned.isEmpty, let data = Data(base64Encoded: cleaned) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
@@ -382,6 +386,9 @@ enum DevToolboxCore {
         }
     }
 
+    /// 复用 CIContext，避免每次二维码预览重绘重建 GPU/CPU 上下文
+    private static let ciContext = CIContext()
+
     /// 生成二维码 PNG（白底黑码，无插值放大保持模块锐利）；内容超出容量时返回 nil。
     /// logo：叠加居中白底圆角垫片 + 图片，约占 24% 边长——建议配合 H 级别（30% 纠错）保扫描。
     static func qrPNG(_ text: String, level: QRCorrectionLevel = .medium, pixels: Int = 600, logo: NSImage? = nil) -> Data? {
@@ -393,7 +400,7 @@ enum DevToolboxCore {
         let transformed = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let white = CIImage(color: CIColor.white).cropped(to: transformed.extent)
         let composed = transformed.composited(over: white)
-        guard let qrCG = CIContext().createCGImage(composed, from: composed.extent) else { return nil }
+        guard let qrCG = Self.ciContext.createCGImage(composed, from: composed.extent) else { return nil }
 
         guard let logo else {
             let rep = NSBitmapImageRep(cgImage: qrCG)
@@ -473,19 +480,25 @@ enum DevToolboxCore {
         var relative: String      // 相对现在
     }
 
-    /// 兼容秒（10 位）/ 毫秒（13 位）输入，其它位数按秒处理；0 = 纪元起点，同样有效
+    /// 自动识别秒（10 位）/ 毫秒（13 位）/ 微秒（16 位）/ 纳秒（19 位）时间戳并归一到秒；
+    /// 按绝对值量级判断，避免负号或前导零误判位数；0 = 纪元起点，同样有效。
     static func normalizeTimestamp(_ raw: String) -> Int? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let value = Int(text) else { return nil }
-        return text.count >= 13 ? value / 1000 : value
+        let magnitude: UInt64 = value == Int.min ? UInt64(Int.max) + 1 : UInt64(abs(value))
+        if magnitude >= 1_000_000_000_000_000_000 { return value / 1_000_000_000 }
+        if magnitude >= 1_000_000_000_000_000 { return value / 1_000_000 }
+        if magnitude >= 1_000_000_000_000 { return value / 1_000 }
+        return value
     }
 
     static func timestampInfo(seconds: Int, now: Date = Date()) -> TimestampInfo {
         let date = Date(timeIntervalSince1970: TimeInterval(seconds))
         let iso = Self.isoFormatter.string(from: date)
         let delta = now.timeIntervalSince(date)
-        var relative: String
-        switch abs(delta) {
+        let absDelta = abs(delta)
+        let relative: String
+        switch absDelta {
         case ..<60:
             relative = delta >= 0 ? AppLanguage.localized("刚刚") : String(format: AppLanguage.localized("%d 秒后"), Int(-delta))
         case ..<3600:
@@ -493,9 +506,12 @@ enum DevToolboxCore {
         case ..<86400:
             relative = delta >= 0 ? String(format: AppLanguage.localized("%d 小时前"), Int(delta / 3600)) : String(format: AppLanguage.localized("%d 小时后"), Int(-delta / 3600))
         default:
-            relative = delta >= 0 ? String(format: AppLanguage.localized("%d 天前"), Int(delta / 86400)) : String(format: AppLanguage.localized("%d 天后"), Int(-delta / 86400))
+            let days = Int(min(absDelta / 86400, Double(Int.max - 1)))
+            relative = delta >= 0 ? String(format: AppLanguage.localized("%d 天前"), days) : String(format: AppLanguage.localized("%d 天后"), days)
         }
-        return TimestampInfo(seconds: seconds, milliseconds: seconds * 1000,
+        let msResult = seconds.multipliedReportingOverflow(by: 1000)
+        let milliseconds = msResult.overflow ? (seconds >= 0 ? Int.max : Int.min) : msResult.partialValue
+        return TimestampInfo(seconds: seconds, milliseconds: milliseconds,
                              localDash: Self.dashFormatter.string(from: date),
                              localSlash: Self.slashFormatter.string(from: date),
                              iso8601: iso, relative: relative)
@@ -512,11 +528,12 @@ enum DevToolboxCore {
     }
 
     /// 解析用户粘贴/输入的日期文本；不带时区标记的格式按本地时区。
-    /// 支持：yyyy-MM-dd[ HH:mm[:ss]]、yyyy/MM/dd[ HH:mm[:ss]]、T 分隔的本地时间、ISO8601（含时区）。
+    /// 支持：yyyy-MM-dd[ HH:mm[:ss]]、yyyy/MM/dd[ HH:mm[:ss]]、T 分隔的本地时间、ISO8601（含时区及可选小数秒）。
     static func parseDate(_ raw: String) -> Date? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        if let date = Self.isoFormatter.date(from: text) { return date }   // ISO8601（含 Z/偏移）
+        if let date = Self.isoFractionalFormatter.date(from: text) { return date } // ISO8601（含毫秒）
+        if let date = Self.isoFormatter.date(from: text) { return date }           // ISO8601（无毫秒）
         for formatter in Self.inputFormatters {
             if let date = formatter.date(from: text) { return date }
         }
@@ -558,6 +575,12 @@ enum DevToolboxCore {
         return formatter
     }()
 
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
     // MARK: - UUID
 
     /// 生成 UUID；默认大写带连字符，两个开关由调用方传入
@@ -590,8 +613,14 @@ enum DevToolboxCore {
                 continue
             }
             let entity = rest[rest.index(after: rest.startIndex)..<semicolon]  // “amp” 这一段
-            result += Self.resolveHTMLEntity(String(entity)) ?? "&"
-            scanner = rest[rest.index(after: semicolon)...]
+            if let resolved = Self.resolveHTMLEntity(String(entity)) {
+                result += resolved
+                scanner = rest[rest.index(after: semicolon)...]
+            } else {
+                // 未识别实体不能跳过到分号（如 URL 里的 &foo=2;bar），只保留 & 前进一字符
+                result += "&"
+                scanner = rest.dropFirst()
+            }
         }
         result += scanner
         return result

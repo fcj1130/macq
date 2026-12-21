@@ -25,10 +25,15 @@ func runProbe() {
     let big = "{\"id\":9007199254740993,\"big\":18446744073709551615}"
     expect(DevToolboxCore.jsonPretty(big)?.contains("9007199254740993") == true
         && DevToolboxCore.jsonPretty(big)?.contains("18446744073709551615") == true, "JSON 大整数精确往返（无浮点舍入）")
+    let slashJSON = "{\"url\":\"https://macq.dev/a/b\"}"
+    expect(DevToolboxCore.jsonPretty(slashJSON)?.contains("https://macq.dev/a/b") == true, "JSON 美化不转义斜杠 /")
+    expect(DevToolboxCore.jsonMinify(slashJSON)?.contains("https://macq.dev/a/b") == true, "JSON 压缩不转义斜杠 /")
 
     expect(DevToolboxCore.base64Decode(DevToolboxCore.base64Encode("你好 dev")) == "你好 dev", "Base64 编解码往返（含中文）")
     expect(DevToolboxCore.base64Decode("aGVs\nbG8=") == "hello", "Base64 解码容忍内部折行（证书/密钥常见）")
     expect(DevToolboxCore.base64Decode("!!!not-base64!!!") == nil, "非法 Base64 返回 nil")
+    expect(DevToolboxCore.base64Decode("!!!!") == nil, "纯非 Base64 符号返回 nil（不误解码为空串）")
+    expect(DevToolboxCore.base64Decode("乱码 aGVsbG8= !!!") == nil, "夹杂乱码的 Base64 返回 nil")
     expect(DevToolboxCore.base64Decode("aGVsbG8=") == "hello", "Base64 解码标准样例")
 
     let urlInput = "a b&c=1?中"
@@ -40,6 +45,11 @@ func runProbe() {
     expect(DevToolboxCore.normalizeTimestamp("1760000000") == 1760000000, "10 位秒级时间戳原样")
     expect(DevToolboxCore.normalizeTimestamp("0") == 0, "时间戳 0（纪元起点）有效")
     expect(DevToolboxCore.normalizeTimestamp("1760000000123") == 1760000000, "13 位毫秒级自动换算成秒")
+    expect(DevToolboxCore.normalizeTimestamp("1760000000123456") == 1760000000, "16 位微秒级自动换算成秒")
+    expect(DevToolboxCore.normalizeTimestamp("1760000000123456789") == 1760000000, "19 位纳秒级自动换算成秒")
+    expect(DevToolboxCore.normalizeTimestamp("-100000000000") == -100000000000, "负 12 位秒数不因负号误判成毫秒")
+    expect(DevToolboxCore.normalizeTimestamp("-1760000000123") == -1760000000, "负 13 位毫秒级正确换算成秒")
+    expect(DevToolboxCore.timestampInfo(seconds: Int.max).milliseconds == Int.max, "超大秒数不发生 Int 乘法溢出崩溃")
     expect(DevToolboxCore.normalizeTimestamp("abc") == nil, "非数字返回 nil")
     let info = DevToolboxCore.timestampInfo(seconds: 0, now: Date(timeIntervalSince1970: 120))
     expect(info.milliseconds == 0 && info.iso8601 == "1970-01-01T00:00:00Z", "时间戳信息：毫秒换算 + ISO8601（UTC）", info.iso8601)
@@ -61,6 +71,8 @@ func runProbe() {
     utcComps.month = 9; utcComps.day = 18; utcComps.hour = 12; utcComps.minute = 15; utcComps.second = 32
     let expectedUTC = Calendar.current.date(from: utcComps)!
     expect(DevToolboxCore.parseDate("2026-09-18T12:15:32Z") == expectedUTC, "解析 ISO8601（Z 时区，绝对时间）")
+    let parsedMsISO = DevToolboxCore.parseDate("2026-09-18T12:15:32.250Z")
+    expect(parsedMsISO != nil && abs((parsedMsISO?.timeIntervalSince(expectedUTC) ?? 99) - 0.25) < 0.001, "解析含毫秒 ISO8601（2026-09-18T12:15:32.250Z）")
     var midnightComps = DateComponents(); midnightComps.year = 2026; midnightComps.month = 9; midnightComps.day = 18
     let midnight = Calendar.current.date(from: midnightComps)!
     expect(DevToolboxCore.parseDate("2026-09-18") == midnight, "纯日期按本地零点")
@@ -87,6 +99,8 @@ func runProbe() {
     expect(DevToolboxCore.htmlDecode("a&nbsp;b&#65;&#x42;") == "a\u{00A0}bAB", "HTML 解码：命名 + 十进制 + 十六进制实体")
     expect(DevToolboxCore.htmlDecode("&copy;&hellip;&mdash;&euro;") == "©…—€", "HTML 解码：常见符号实体")
     expect(DevToolboxCore.htmlDecode("孤立的 & 后面没有分号") == "孤立的 & 后面没有分号", "孤立 & 原样保留")
+    expect(DevToolboxCore.htmlDecode("a=1&foo=2;bar=3") == "a=1&foo=2;bar=3", "HTML 解码：未识别实体不吞掉后续文本")
+    expect(DevToolboxCore.htmlDecode("&foo&amp;") == "&foo&", "HTML 解码：未识别 & 后紧跟真实体正常解码")
 
     // ── 工具：排序模型 + 持久化
     let settings = ToolSettings(tool: "devToolbox-probe", schema: 1)
@@ -142,6 +156,18 @@ func runProbe() {
     expect(DevToolboxCore.color(fromHex: "#12345") == nil, "长度不对返回 nil")
     // 灰色空间归一化：calibrated 白也要给出 #FFFFFF
     expect(DevToolboxCore.hexString(NSColor(calibratedWhite: 1, alpha: 1)) == "#FFFFFF", "calibrated 空间归一化到 sRGB")
+    // ScreenEyedropper.centerPixel：RGBA8 / Display P3 图像中心采样归一化到 sRGB（不按裸 BGRA 错读通道）
+    if let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+       let ctx = CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+                           space: srgb, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue) {
+        ctx.setFillColor(CGColor(colorSpace: srgb, components: [0.2, 0.4, 0.8, 1])!)
+        ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        if let cg = ctx.makeImage(), let sampled = ScreenEyedropper.centerPixel(cg) {
+            expect(DevToolboxCore.hexString(sampled) == "#3366CC", "ScreenEyedropper RGBA8 中心像素通道准确（#3366CC）", DevToolboxCore.hexString(sampled))
+        } else {
+            expect(false, "ScreenEyedropper 采样失败")
+        }
+    }
     expect(has("美化") && has("压缩"), "JSON 工具的方向切换")
 
     // 图标合法性：SF Symbol 不存在会运行时降级成空白（toolbox 那次的教训），全部校验
@@ -343,6 +369,13 @@ func runPasswordProbe() {
     var c4 = DevToolboxCore.PasswordConfig(); c4.digits = false; c4.lowercase = false; c4.uppercase = false; c4.special = false
     expect(P.generate(c4, rng: &rng).isEmpty, "全关返回空")
 
+    // 开启特殊字符但字符集被清空（或全为混淆/空白字符）→ 不除零崩溃，退回其余已勾选池
+    var cEmptySpecial = DevToolboxCore.PasswordConfig()
+    cEmptySpecial.special = true
+    cEmptySpecial.specialChars = "  0OiIl  "
+    let outEmptySpecial = P.generate(cEmptySpecial, rng: &rng)
+    expect(outEmptySpecial.count == 1 && outEmptySpecial[0].count == 16, "特殊字符池为空时不除零崩溃，正常生成")
+
     // 持久化往返（面板的 tool.password 走这条路）
     var c5 = DevToolboxCore.PasswordConfig(); c5.digits = false; c5.length = 32; c5.count = 7; c5.specialChars = "<>"
     let data = try! JSONEncoder().encode(c5)
@@ -435,7 +468,7 @@ func runNotepadProbe() {
     var changes = 0
     store.onChange = { changes += 1 }
     store.markHandled(r2)
-    expect(!store.dueIDs.contains(r2) && changes > 0, "已处理：退出到点集合并通知便签")
+    expect(!store.dueIDs.contains(r2) && changes == 1, "已处理：退出到点集合且仅通知便签一次", "changes=\(changes)")
     expect(store.notes.first { $0.id == r2 }?.hasPendingReminder == false, "已处理：闹钟消失")
     store.update(r2, text: "提醒已到", remindAt: Date().addingTimeInterval(-30))
     expect(store.dueIDs.contains(r2), "改提醒时间：重置已处理，重新提醒")
@@ -545,6 +578,8 @@ func runHeaderProbe() {
     expect(DevToolboxCore.parseHeaders(lines(["accept", "*/*", "x-empty"]))?.last?.value == "", "格式 1：奇数行末项给空值")
     expect(DevToolboxCore.headersToJSON("这不是 header\n随便一段话") == nil, "非 header 文本返回 nil")
     expect(DevToolboxCore.headersToJSON("  \n ") == nil, "空白输入返回 nil")
+    expect(DevToolboxCore.headersToJSON("Content-Length: 123\nConnection: keep-alive") == "{}", "全被排除的头 → JSON 输出 {}")
+    expect(DevToolboxCore.headersToLines("Content-Length: 123\nConnection: keep-alive") == "[]", "全被排除的头 → 数组输出 []")
     expect(DevToolboxCore.parseHeaders("已解码：\nmessage ClientVariations {\n}") == nil, "只有注释段返回 nil")
 
     // 真实样本：Google 搜索请求（HTTP/2 伪头 + 尾部「已解码：」注释段），cookie 截短

@@ -1,18 +1,35 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct DevLanguageRawKey: EnvironmentKey {
+    static let defaultValue: String = AppLanguage.systemLanguage.rawValue
+}
+
+private extension EnvironmentValues {
+    var devLanguageRaw: String {
+        get { self[DevLanguageRawKey.self] }
+        set { self[DevLanguageRawKey.self] = newValue }
+    }
+}
+
 /// 开发者工具箱面板：左侧工具导航（可拖拽排序）+ 右侧操作区。
 struct DevToolboxPanelView: View {
     let tool: DevToolbox
     let state: DevToolboxPanelState
+    @AppStorage(AppLanguage.storageKey) private var languageRaw = AppLanguage.systemLanguage.rawValue
+
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
 
     var body: some View {
+        let localeID = (AppLanguage(rawValue: languageRaw) ?? AppLanguage.systemLanguage).localeIdentifier
         HStack(spacing: 0) {
             nav
             Divider()
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .environment(\.devLanguageRaw, languageRaw)
+        .environment(\.locale, Locale(identifier: localeID))
     }
 
     // MARK: - 左侧导航
@@ -26,7 +43,7 @@ struct DevToolboxPanelView: View {
                         .padding(.vertical, 1)
                         // 拖拽排序随时可用（面板里没有编辑模式的概念）
                         .reorderable(id: item.rawValue, enabled: true,
-                                     preview: Label(AppLanguage.localized(item.name), systemImage: item.icon))
+                                     preview: Label(tr(item.name), systemImage: item.icon))
                         .dropDestination(for: String.self) { dragged, _ in
                             guard let id = dragged.first, let from = DevTool(rawValue: id) else { return false }
                             withAnimation { tool.move(from, to: item) }
@@ -46,7 +63,7 @@ struct DevToolboxPanelView: View {
             Image(systemName: item.icon)
                 .frame(width: 18)
                 .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-            Text(AppLanguage.localized(item.name))
+            Text(tr(item.name))
                 .font(.system(size: 12.5))
                 .lineLimit(1)
             Spacer(minLength: 0)
@@ -140,9 +157,13 @@ private struct LiveConverter: View {
     let placeholder: String
     let emptyHint: String
 
+    @Environment(\.devLanguageRaw) private var languageRaw
     @State private var direction = 0
     @State private var input = ""
     @State private var copied = false
+    @State private var copyToken = 0
+
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
 
     private var output: String? {
         guard !input.isEmpty else { return nil }
@@ -155,25 +176,25 @@ private struct LiveConverter: View {
                 if directions.count > 1 {
                     Picker("", selection: $direction) {
                         ForEach(directions.indices, id: \.self) { index in
-                            Text(AppLanguage.localized(directions[index].label)).tag(index)
+                            Text(tr(directions[index].label)).tag(index)
                         }
                     }
                     .pickerStyle(.segmented)
                     .frame(width: 170)
                 } else {
                     // 单向转换：单段选择器没有意义，直接显示工具名
-                    Text(AppLanguage.localized(title)).font(.headline)
+                    Text(tr(title)).font(.headline)
                 }
                 Spacer()
                 if input.isEmpty {
-                    if directions.count > 1 { Text(AppLanguage.localized(title)).font(.headline) }
+                    if directions.count > 1 { Text(tr(title)).font(.headline) }
                 } else if let output {
-                    Button(copied ? AppLanguage.localized("已复制 ✓") : AppLanguage.localized("复制结果")) { copy(output) }
+                    Button(copied ? tr("已复制 ✓") : tr("复制结果")) { copy(output) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(output.isEmpty)
                 } else {
-                    Label(String(format: AppLanguage.localized("无法%@"), AppLanguage.localized(directions[direction].label)), systemImage: "exclamationmark.triangle")
+                    Label(String(format: tr("无法%@"), tr(directions[direction].label)), systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -201,9 +222,9 @@ private struct LiveConverter: View {
 
     /// 输出侧三态：空输入 → 灰提示；转换失败 → 橙字；正常 → 结果
     private var outputPaneText: String {
-        if input.isEmpty { return AppLanguage.localized(emptyHint) }
-        if let output { return output.isEmpty ? AppLanguage.localized("（空结果）") : output }
-        return String(format: AppLanguage.localized("输入无法%@"), AppLanguage.localized(directions[direction].label))
+        if input.isEmpty { return tr(emptyHint) }
+        if let output { return output.isEmpty ? tr("（空结果）") : output }
+        return String(format: tr("输入无法%@"), tr(directions[direction].label))
     }
 
     private var outputPaneColor: Color {
@@ -217,7 +238,7 @@ private struct LiveConverter: View {
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(alignment: .topLeading) {
                 if text.wrappedValue.isEmpty {
-                    Text(AppLanguage.localized(placeholder))
+                    Text(tr(placeholder))
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(.tertiary)
                         .padding(10)
@@ -229,17 +250,24 @@ private struct LiveConverter: View {
     private func copy(_ value: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
+        copyToken += 1
+        let token = copyToken
         copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            if copyToken == token { copied = false }
+        }
     }
 }
 
 // MARK: - 时间戳
 
 private struct TimestampTool: View {
+    @Environment(\.devLanguageRaw) private var languageRaw
     @State private var input = ""
     @State private var dateInput = ""
     @State private var copiedRow: String?
+
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
 
     /// TimelineView 只在可见时更新，窗口收起时不会空转
     private var info: DevToolboxCore.TimestampInfo? {
@@ -251,8 +279,8 @@ private struct TimestampTool: View {
             TimelineView(.periodic(from: .now, by: 1)) { timeline in
                 let now = DevToolboxCore.timestampInfo(seconds: Int(timeline.date.timeIntervalSince1970))
                 HStack(spacing: 18) {
-                    clockRow(label: AppLanguage.localized("当前秒"), value: "\(now.seconds)")
-                    clockRow(label: AppLanguage.localized("当前毫秒"), value: "\(now.milliseconds)")
+                    clockRow(label: tr("当前秒"), value: "\(now.seconds)")
+                    clockRow(label: tr("当前毫秒"), value: "\(now.milliseconds)")
                     Spacer()
                 }
                 .padding(.bottom, 2)
@@ -262,21 +290,21 @@ private struct TimestampTool: View {
 
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(AppLanguage.localized("时间戳 → 日期")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    TextField(AppLanguage.localized("秒或毫秒，如 1760000000"), text: $input)
+                    Text(tr("时间戳 → 日期")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    TextField(tr("秒或毫秒，如 1760000000"), text: $input)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12, design: .monospaced))
                     if let info {
                         VStack(alignment: .leading, spacing: 3) {
-                            copyableRow(AppLanguage.localized("本地日期"), info.localDash, "dash")
-                            copyableRow(AppLanguage.localized("本地日期"), info.localSlash, "slash")
+                            copyableRow(tr("本地日期"), info.localDash, "dash")
+                            copyableRow(tr("本地日期"), info.localSlash, "slash")
                             // 纯展示行才开 textSelection；可点击行开着会被文本选择吃掉点击
                             row("ISO 8601", info.iso8601).textSelection(.enabled)
-                            row(AppLanguage.localized("相对"), info.relative).textSelection(.enabled)
+                            row(tr("相对"), info.relative).textSelection(.enabled)
                         }
                         .font(.system(size: 12, design: .monospaced))
                     } else if !input.isEmpty {
-                        Text(AppLanguage.localized("不是有效的时间戳"))
+                        Text(tr("不是有效的时间戳"))
                             .font(.caption).foregroundStyle(.orange)
                     }
                 }
@@ -284,18 +312,18 @@ private struct TimestampTool: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(AppLanguage.localized("日期 → 时间戳")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    TextField(AppLanguage.localized("粘贴或输入：2026-09-18 20:15:32"), text: $dateInput)
+                    Text(tr("日期 → 时间戳")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    TextField(tr("粘贴或输入：2026-09-18 20:15:32"), text: $dateInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12, design: .monospaced))
                     if let date = DevToolboxCore.parseDate(dateInput) {
                         VStack(alignment: .leading, spacing: 3) {
-                            copyableRow(AppLanguage.localized("秒级"), "\(DevToolboxCore.timestamp(from: date))", "date-sec")
-                            copyableRow(AppLanguage.localized("毫秒级"), "\(DevToolboxCore.timestampMs(from: date))", "date-ms")
+                            copyableRow(tr("秒级"), "\(DevToolboxCore.timestamp(from: date))", "date-sec")
+                            copyableRow(tr("毫秒级"), "\(DevToolboxCore.timestampMs(from: date))", "date-ms")
                         }
                         .font(.system(size: 12, design: .monospaced))
                     } else if !dateInput.isEmpty {
-                        Text(AppLanguage.localized("无法解析（支持 2026-09-18 20:15:32 / 2026/09/18 / ISO8601）"))
+                        Text(tr("无法解析（支持 2026-09-18 20:15:32 / 2026/09/18 / ISO8601）"))
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -340,16 +368,12 @@ private struct TimestampTool: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { if copiedRow == id { copiedRow = nil } }
         }
     }
-
-    private func copy(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-    }
 }
 
 // MARK: - UUID
 
 private struct UUIDTool: View {
+    @Environment(\.devLanguageRaw) private var languageRaw
     @State private var items: [String] = []
     @State private var copiedIndex: Int?
     @State private var hovering: Int?
@@ -358,6 +382,8 @@ private struct UUIDTool: View {
     @State private var uppercase = true
     @State private var hyphenated = true
     @State private var countText = "1"
+
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
 
     private var count: Int {
         let parsed = Int(countText.trimmingCharacters(in: .whitespaces)) ?? 1
@@ -373,13 +399,13 @@ private struct UUIDTool: View {
                     Button {
                         generate()
                     } label: {
-                        Label(AppLanguage.localized("生成"), systemImage: "arrow.clockwise")
+                        Label(tr("生成"), systemImage: "arrow.clockwise")
                             .padding(.horizontal, 8)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     HStack(spacing: 4) {
-                        Text(AppLanguage.localized("数量")).font(.caption).foregroundStyle(.secondary)
+                        Text(tr("数量")).font(.caption).foregroundStyle(.secondary)
                         TextField("1", text: $countText)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
@@ -390,24 +416,24 @@ private struct UUIDTool: View {
                     Spacer()
                 }
                 HStack(spacing: 14) {
-                    Toggle(AppLanguage.localized("大写"), isOn: $uppercase).toggleStyle(.switch).controlSize(.mini)
-                    Toggle(AppLanguage.localized("连字符"), isOn: $hyphenated).toggleStyle(.switch).controlSize(.mini)
+                    Toggle(tr("大写"), isOn: $uppercase).toggleStyle(.switch).controlSize(.mini)
+                    Toggle(tr("连字符"), isOn: $hyphenated).toggleStyle(.switch).controlSize(.mini)
                 }
-                Text(AppLanguage.localized("生成 UUID v4，点击结果复制"))
+                Text(tr("生成 UUID v4，点击结果复制"))
                     .font(.caption2).foregroundStyle(.tertiary)
             }
             .padding(12)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
 
             if items.isEmpty {
-                Text(AppLanguage.localized("生成 UUID v4，可选大小写与连字符"))
+                Text(tr("生成 UUID v4，可选大小写与连字符"))
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
             } else {
                 HStack {
-                    Text(String(format: AppLanguage.localized("点击结果复制 · 最多保留 %d 条"), Self.maxItems))
+                    Text(String(format: tr("点击结果复制 · 最多保留 %d 条"), Self.maxItems))
                         .font(.caption2).foregroundStyle(.tertiary)
                     Spacer()
                     Button {
@@ -415,7 +441,7 @@ private struct UUIDTool: View {
                         copiedIndex = nil
                         hovering = nil
                     } label: {
-                        Label(AppLanguage.localized("清空"), systemImage: "trash")
+                        Label(tr("清空"), systemImage: "trash")
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
@@ -484,16 +510,19 @@ private struct UUIDTool: View {
 
 /// 哈希工具：输入一次，四种算法摘要同屏展示，每行点击复制；大写开关默认小写
 private struct HashTool: View {
+    @Environment(\.devLanguageRaw) private var languageRaw
     @State private var input = ""
     @State private var uppercase = false
     @State private var copiedAlgo: DevToolboxCore.HashAlgorithm?
+
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Hash").font(.headline)
                 Spacer()
-                Toggle(AppLanguage.localized("大写"), isOn: $uppercase)
+                Toggle(tr("大写"), isOn: $uppercase)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
             }
@@ -505,7 +534,7 @@ private struct HashTool: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .overlay(alignment: .topLeading) {
                     if input.isEmpty {
-                        Text(AppLanguage.localized("输入要计算摘要的文本…"))
+                        Text(tr("输入要计算摘要的文本…"))
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.tertiary)
                             .padding(10)
@@ -514,7 +543,7 @@ private struct HashTool: View {
                 }
 
             if input.isEmpty {
-                Text(AppLanguage.localized("MD5 / SHA-1 / SHA-256 / SHA-512，输入即算，点击结果复制"))
+                Text(tr("MD5 / SHA-1 / SHA-256 / SHA-512，输入即算，点击结果复制"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -562,26 +591,29 @@ private struct HashTool: View {
 
 /// 二维码生成：左侧输入，右侧预览；纠错级别可选，图片可复制可导出 PNG
 private struct QRTool: View {
+    @Environment(\.devLanguageRaw) private var languageRaw
     @State private var input = ""
     @State private var level: DevToolboxCore.QRCorrectionLevel = .medium
     @State private var copied = false
+    @State private var copyToken = 0
     @State private var exported = false
+    @State private var exportToken = 0
     @State private var logo: NSImage?
+    @State private var cachedPNG: Data?
+    @State private var cachedPreview: NSImage?
     @State private var mode = 0
     @State private var decodeImage: NSImage?
     @State private var decodeResults: [String] = []
     @State private var copiedDecode: Int?
     @State private var hoverDecode: Int?
 
-    private var png: Data? {
-        DevToolboxCore.qrPNG(input, level: level, logo: logo)
-    }
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
 
     var body: some View {
         VStack(spacing: 10) {
             Picker("", selection: $mode) {
-                Text(AppLanguage.localized("生成")).tag(0)
-                Text(AppLanguage.localized("解析")).tag(1)
+                Text(tr("生成")).tag(0)
+                Text(tr("解析")).tag(1)
             }
             .pickerStyle(.segmented)
             .frame(width: 170)
@@ -589,20 +621,28 @@ private struct QRTool: View {
             if mode == 0 { generator } else { decoder }
         }
         .padding(14)
+        .onChange(of: input) { _, _ in regenerateQR() }
+        .onChange(of: level) { _, _ in regenerateQR() }
+    }
+
+    private func regenerateQR() {
+        let data = DevToolboxCore.qrPNG(input, level: level, logo: logo)
+        cachedPNG = data
+        cachedPreview = data.flatMap(NSImage.init(data:))
     }
 
     private var generator: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Picker(AppLanguage.localized("纠错"), selection: $level) {
+                    Picker(tr("纠错"), selection: $level) {
                         ForEach(DevToolboxCore.QRCorrectionLevel.allCases) { item in
                             Text(item.rawValue).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)
                     .frame(width: 180)
-                    Text(String(format: AppLanguage.localized("纠错 %@，级别越高可容纳内容越少%@"), level.hint, logo != nil ? AppLanguage.localized("；已加 Logo 建议用 H") : ""))
+                    Text(String(format: tr("纠错 %@，级别越高可容纳内容越少%@"), level.hint, logo != nil ? tr("；已加 Logo 建议用 H") : ""))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -613,10 +653,13 @@ private struct QRTool: View {
                             .scaledToFit()
                             .frame(width: 22, height: 22)
                             .clipShape(RoundedRectangle(cornerRadius: 4))
-                        Button(AppLanguage.localized("移除 Logo")) { self.logo = nil }
-                            .controlSize(.mini)
+                        Button(tr("移除 Logo")) {
+                            self.logo = nil
+                            regenerateQR()
+                        }
+                        .controlSize(.mini)
                     } else {
-                        Button(AppLanguage.localized("添加 Logo…")) { pickLogo() }
+                        Button(tr("添加 Logo…")) { pickLogo() }
                             .controlSize(.mini)
                     }
                 }
@@ -626,30 +669,30 @@ private struct QRTool: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(alignment: .topLeading) {
                         if input.isEmpty {
-                            Text(AppLanguage.localized("输入要编码的内容（网址 / 文本 / 名片…）"))
+                            Text(tr("输入要编码的内容（网址 / 文本 / 名片…）"))
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(.tertiary)
                                 .padding(10)
                                 .allowsHitTesting(false)
                         }
                     }
-                if !input.isEmpty && png == nil {
-                    Label(AppLanguage.localized("无法生成：内容超出二维码容量"), systemImage: "exclamationmark.triangle")
+                if !input.isEmpty && cachedPNG == nil {
+                    Label(tr("无法生成：内容超出二维码容量"), systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
             }
             VStack(spacing: 8) {
-                if let png, let image = NSImage(data: png) {
+                if let png = cachedPNG, let image = cachedPreview {
                     Image(nsImage: image)
                         .resizable()
                         .interpolation(.none)
                         .frame(width: 190, height: 190)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
-                    Button(copied ? AppLanguage.localized("已复制 ✓") : AppLanguage.localized("复制图片")) { copyPNG(png) }
+                    Button(copied ? tr("已复制 ✓") : tr("复制图片")) { copyPNG(png) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                    Button(exported ? AppLanguage.localized("已导出 ✓") : AppLanguage.localized("导出 PNG…")) { exportPNG(png) }
+                    Button(exported ? tr("已导出 ✓") : tr("导出 PNG…")) { exportPNG(png) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 } else {
@@ -657,7 +700,7 @@ private struct QRTool: View {
                         .fill(.quinary)
                         .frame(width: 190, height: 190)
                         .overlay {
-                            Text(input.isEmpty ? AppLanguage.localized("预览") : AppLanguage.localized("超容量"))
+                            Text(input.isEmpty ? tr("预览") : tr("超容量"))
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                         }
@@ -671,12 +714,12 @@ private struct QRTool: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    Button(AppLanguage.localized("选择图片…")) { pickDecodeImage() }
+                    Button(tr("选择图片…")) { pickDecodeImage() }
                         .controlSize(.mini)
-                    Button(AppLanguage.localized("从剪贴板读取")) { readClipboardImage() }
+                    Button(tr("从剪贴板读取")) { readClipboardImage() }
                         .controlSize(.mini)
                 }
-                Text(AppLanguage.localized("支持选择、粘贴（先复制图片再点「从剪贴板读取」）或直接拖入图片"))
+                Text(tr("支持选择、粘贴（先复制图片再点「从剪贴板读取」）或直接拖入图片"))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                 if let decodeImage {
@@ -690,7 +733,7 @@ private struct QRTool: View {
                         .fill(.quinary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .overlay {
-                            Text(AppLanguage.localized("拖入或选择图片"))
+                            Text(tr("拖入或选择图片"))
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                         }
@@ -699,11 +742,11 @@ private struct QRTool: View {
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 if decodeImage == nil {
-                    Text(AppLanguage.localized("解析结果"))
+                    Text(tr("解析结果"))
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 } else if decodeResults.isEmpty {
-                    Label(AppLanguage.localized("未发现二维码"), systemImage: "exclamationmark.triangle")
+                    Label(tr("未发现二维码"), systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {
@@ -772,13 +815,18 @@ private struct QRTool: View {
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url, let image = NSImage(contentsOf: url) else { return }
         logo = image
+        regenerateQR()
     }
 
     private func copyPNG(_ data: Data) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setData(data, forType: .png)
+        copyToken += 1
+        let token = copyToken
         copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            if copyToken == token { copied = false }
+        }
     }
 
     private func exportPNG(_ data: Data) {
@@ -788,8 +836,12 @@ private struct QRTool: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try data.write(to: url)
+            exportToken += 1
+            let token = exportToken
             exported = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { exported = false }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                if exportToken == token { exported = false }
+            }
         } catch {
             NSAlert(error: error).runModal()
         }
@@ -800,11 +852,29 @@ private struct QRTool: View {
 
 /// 取色器：HSB 色区 + 屏幕取色 + HEX 反查；支持透明度
 private struct ColorPickTool: View {
-    @State private var color: NSColor = .systemBlue
+    @Environment(\.devLanguageRaw) private var languageRaw
+    /// 独立维护 HSB 状态：拖到黑白边缘（s=0 或 b=0）时色相不会因 sRGB 反算归零而跳回红色
+    @State private var hsb: HSB
     @State private var hexInput = ""
     @State private var copiedTag: String?
 
     @State private var padSize: CGSize = .zero
+
+    init() {
+        let c = NSColor.systemBlue.usingColorSpace(.sRGB) ?? NSColor(srgbRed: 0, green: 0.48, blue: 1, alpha: 1)
+        _hsb = State(initialValue: HSB(
+            h: Double(c.hueComponent),
+            s: Double(c.saturationComponent),
+            b: Double(c.brightnessComponent),
+            a: Double(c.alphaComponent)
+        ))
+    }
+
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
+
+    private var color: NSColor {
+        NSColor(hue: CGFloat(hsb.h), saturation: CGFloat(hsb.s), brightness: CGFloat(hsb.b), alpha: CGFloat(hsb.a))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -845,7 +915,8 @@ private struct ColorPickTool: View {
                 strip(
                     background: AnyView(ZStack {
                         checkerboard
-                        Capsule().fill(LinearGradient(colors: [.clear, Color(nsColor: color)], startPoint: .leading, endPoint: .trailing))
+                        // 终点色始终满不透明，避免拉到 0% 透明度后滑轨消失
+                        Capsule().fill(LinearGradient(colors: [.clear, Color(nsColor: color.withAlphaComponent(1))], startPoint: .leading, endPoint: .trailing))
                     }),
                     value: hsb.a,
                     onSet: { setHSB(a: $0) }
@@ -858,27 +929,27 @@ private struct ColorPickTool: View {
                     .fill(Color(nsColor: color))
                     .frame(width: 34, height: 26)
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
-                TextField(AppLanguage.localized("粘贴 HEX：#34ABCD / #34ABCD80 / #F90"), text: $hexInput)
+                TextField(tr("粘贴 HEX：#34ABCD / #34ABCD80 / #F90"), text: $hexInput)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
                     .onSubmit { applyHex() }
-                Button(AppLanguage.localized("应用")) { applyHex() }
+                Button(tr("应用")) { applyHex() }
                     .controlSize(.small)
                 if !hexInput.isEmpty && DevToolboxCore.color(fromHex: hexInput) == nil {
                     Image(systemName: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                 }
                 Spacer(minLength: 8)
-                Button(AppLanguage.localized("屏幕取色")) { sample() }
+                Button(tr("屏幕取色")) { sample() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
 
             VStack(alignment: .leading, spacing: 4) {
                 copyable("HEX", DevToolboxCore.hexString(color), "hex")
-                copyable(AppLanguage.localized("HEX+透明度"), DevToolboxCore.hexString(color, includeAlpha: true), "hexa")
+                copyable(tr("HEX+透明度"), DevToolboxCore.hexString(color, includeAlpha: true), "hexa")
                 copyable("CSS", DevToolboxCore.cssRGBA(color), "css")
-                plain(AppLanguage.localized("分量"), components)
+                plain(tr("分量"), components)
             }
             .font(.system(size: 12, design: .monospaced))
         }
@@ -933,21 +1004,27 @@ private struct ColorPickTool: View {
 
     private struct HSB { var h = 0.58, s = 1.0, b = 1.0, a = 1.0 }
 
-    private var hsb: HSB {
-        let c = color.usingColorSpace(.sRGB) ?? color
-        return HSB(h: Double(c.hueComponent), s: Double(c.saturationComponent), b: Double(c.brightnessComponent), a: Double(c.alphaComponent))
-    }
-
     private func clamp01(_ v: CGFloat) -> Double { Double(min(max(v, 0), 1)) }
 
-    /// 局部改 HSB 后写回 color（色区/色条拖动共用）
+    /// 局部改 HSB（色区/色条拖动共用）
     private func setHSB(s: Double? = nil, b: Double? = nil, h: Double? = nil, a: Double? = nil) {
-        var v = hsb
-        if let s { v.s = s }
-        if let b { v.b = b }
-        if let h { v.h = h }
-        if let a { v.a = a }
-        color = NSColor(hue: CGFloat(v.h), saturation: CGFloat(v.s), brightness: CGFloat(v.b), alpha: CGFloat(v.a))
+        if let s { hsb.s = s }
+        if let b { hsb.b = b }
+        if let h { hsb.h = h }
+        if let a { hsb.a = a }
+    }
+
+    /// 外部颜色（HEX / 屏幕取色）同步到 HSB；纯黑白灰不覆盖已有色相
+    private func applyExternalColor(_ incoming: NSColor) {
+        let c = incoming.usingColorSpace(.sRGB) ?? incoming
+        let s = Double(c.saturationComponent)
+        let b = Double(c.brightnessComponent)
+        if s > 0.0001 && b > 0.0001 {
+            hsb.h = Double(c.hueComponent)
+        }
+        hsb.s = s
+        hsb.b = b
+        hsb.a = Double(c.alphaComponent)
     }
 
     private var components: String {
@@ -960,12 +1037,12 @@ private struct ColorPickTool: View {
         // 自研取色（ScreenEyedropper）：透明覆盖层+实时捕获，屏幕是活的，⌘Tab 可用。
         // NSColorSampler 的会话会锁死 ⌘Tab（实测），弃用。
         ScreenEyedropper.shared.pick { picked in
-            color = picked
+            applyExternalColor(picked)
         }
     }
 
     private func applyHex() {
-        if let parsed = DevToolboxCore.color(fromHex: hexInput) { color = parsed }
+        if let parsed = DevToolboxCore.color(fromHex: hexInput) { applyExternalColor(parsed) }
     }
 
     private func plain(_ label: String, _ value: String) -> some View {
@@ -1052,6 +1129,7 @@ struct PlainTextView: NSViewRepresentable {
 
 private struct PasswordTool: View {
     let tool: DevToolbox
+    @Environment(\.devLanguageRaw) private var languageRaw
 
     init(tool: DevToolbox) { self.tool = tool }
 
@@ -1063,6 +1141,8 @@ private struct PasswordTool: View {
 
     private static let maxItems = 100
 
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
+
     private var length: Int {
         let parsed = Int(lengthText.trimmingCharacters(in: .whitespaces)) ?? 16
         return min(128, max(4, parsed))
@@ -1073,7 +1153,12 @@ private struct PasswordTool: View {
         return min(100, max(1, parsed))
     }
 
-    private var poolEmpty: Bool { DevToolboxCore.PasswordGen.specialPool(tool.password).isEmpty && !tool.password.digits && !tool.password.lowercase && !tool.password.uppercase }
+    private var poolEmpty: Bool {
+        !tool.password.digits
+            && !tool.password.lowercase
+            && !tool.password.uppercase
+            && (!tool.password.special || DevToolboxCore.PasswordGen.specialPool(tool.password).isEmpty)
+    }
 
     var body: some View {
         @Bindable var tool = tool
@@ -1083,13 +1168,14 @@ private struct PasswordTool: View {
                     Button {
                         generate()
                     } label: {
-                        Label(AppLanguage.localized("生成"), systemImage: "arrow.clockwise")
+                        Label(tr("生成"), systemImage: "arrow.clockwise")
                             .padding(.horizontal, 8)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(poolEmpty)
                     HStack(spacing: 4) {
-                        Text(AppLanguage.localized("长度")).font(.caption).foregroundStyle(.secondary)
+                        Text(tr("长度")).font(.caption).foregroundStyle(.secondary)
                         TextField("16", text: $lengthText)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
@@ -1098,7 +1184,7 @@ private struct PasswordTool: View {
                         Text("4–128").font(.caption2).foregroundStyle(.tertiary)
                     }
                     HStack(spacing: 4) {
-                        Text(AppLanguage.localized("数量")).font(.caption).foregroundStyle(.secondary)
+                        Text(tr("数量")).font(.caption).foregroundStyle(.secondary)
                         TextField("1", text: $countText)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
@@ -1109,37 +1195,37 @@ private struct PasswordTool: View {
                     Spacer()
                 }
                 HStack(spacing: 14) {
-                    Toggle(AppLanguage.localized("数字"), isOn: $tool.password.digits).toggleStyle(.switch).controlSize(.mini)
-                    Toggle(AppLanguage.localized("小写"), isOn: $tool.password.lowercase).toggleStyle(.switch).controlSize(.mini)
-                    Toggle(AppLanguage.localized("大写"), isOn: $tool.password.uppercase).toggleStyle(.switch).controlSize(.mini)
-                    Toggle(AppLanguage.localized("特殊字符"), isOn: $tool.password.special).toggleStyle(.switch).controlSize(.mini)
+                    Toggle(tr("数字"), isOn: $tool.password.digits).toggleStyle(.switch).controlSize(.mini)
+                    Toggle(tr("小写"), isOn: $tool.password.lowercase).toggleStyle(.switch).controlSize(.mini)
+                    Toggle(tr("大写"), isOn: $tool.password.uppercase).toggleStyle(.switch).controlSize(.mini)
+                    Toggle(tr("特殊字符"), isOn: $tool.password.special).toggleStyle(.switch).controlSize(.mini)
                 }
                 if tool.password.special {
                     HStack(spacing: 6) {
-                        Text(AppLanguage.localized("字符集")).font(.caption).foregroundStyle(.secondary)
+                        Text(tr("字符集")).font(.caption).foregroundStyle(.secondary)
                         TextField("!@#$%^&*-_=+?", text: $tool.password.specialChars)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
                             .frame(maxWidth: 220)
-                        Text(AppLanguage.localized("已剔除 0 O i l I")).font(.caption2).foregroundStyle(.tertiary)
+                        Text(tr("已剔除 0 O i l I")).font(.caption2).foregroundStyle(.tertiary)
                     }
                 }
                 if poolEmpty {
-                    Text(AppLanguage.localized("至少勾选一类字符，或补上特殊字符集")).font(.caption).foregroundStyle(.orange)
+                    Text(tr("至少勾选一类字符，或补上特殊字符集")).font(.caption).foregroundStyle(.orange)
                 }
             }
             .padding(12)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
 
             if items.isEmpty {
-                Text(AppLanguage.localized("随机密码生成器，四类字符各保底一个，其余从全池抽取"))
+                Text(tr("随机密码生成器，四类字符各保底一个，其余从全池抽取"))
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 24)
             } else {
                 HStack {
-                    Text(String(format: AppLanguage.localized("点击结果复制 · 最多保留 %d 条"), Self.maxItems))
+                    Text(String(format: tr("点击结果复制 · 最多保留 %d 条"), Self.maxItems))
                         .font(.caption2).foregroundStyle(.tertiary)
                     Spacer()
                     Button {
@@ -1147,7 +1233,7 @@ private struct PasswordTool: View {
                         copiedIndex = nil
                         hovering = nil
                     } label: {
-                        Label(AppLanguage.localized("清空"), systemImage: "trash")
+                        Label(tr("清空"), systemImage: "trash")
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
@@ -1203,22 +1289,24 @@ private struct PasswordTool: View {
         }
     }
 
-    /// 按当前字符池与长度估算熵，给个粗略强度指示
+    /// 按该条密码实际包含的字符类别估算熵，避免后续修改开关污染已生成密码的强度标签
     private func strengthBadge(_ pw: String) -> some View {
         var pool = 0
-        if tool.password.digits { pool += DevToolboxCore.PasswordGen.digitPool.count }
-        if tool.password.lowercase { pool += DevToolboxCore.PasswordGen.lowerPool.count }
-        if tool.password.uppercase { pool += DevToolboxCore.PasswordGen.upperPool.count }
-        if tool.password.special { pool += DevToolboxCore.PasswordGen.specialPool(tool.password).count }
+        if pw.contains(where: \.isNumber) { pool += DevToolboxCore.PasswordGen.digitPool.count }
+        if pw.contains(where: \.isLowercase) { pool += DevToolboxCore.PasswordGen.lowerPool.count }
+        if pw.contains(where: \.isUppercase) { pool += DevToolboxCore.PasswordGen.upperPool.count }
+        if pw.contains(where: { !($0.isLetter || $0.isNumber) }) {
+            pool += max(DevToolboxCore.PasswordGen.specialPool(tool.password).count, 13)
+        }
         let bits = Double(pw.count) * log2(Double(max(pool, 2)))
-        let (label, color): (String, Color) = bits < 50 ? (AppLanguage.localized("弱"), .orange) : bits < 80 ? (AppLanguage.localized("中"), .yellow) : (AppLanguage.localized("强"), .green)
+        let (label, color): (String, Color) = bits < 50 ? (tr("弱"), .orange) : bits < 80 ? (tr("中"), .yellow) : (tr("强"), .green)
         return Text(label)
             .font(.caption2.weight(.medium))
             .foregroundStyle(color)
             .padding(.horizontal, 7)
             .padding(.vertical, 1)
             .background(color.opacity(0.15), in: Capsule())
-            .help(String(format: AppLanguage.localized("熵 ≈ %d bits"), Int(bits)))
+            .help(String(format: tr("熵 ≈ %d bits"), Int(bits)))
     }
 
     private func generate() {
@@ -1247,6 +1335,7 @@ struct NotepadPreviewHost: View {
 /// 拖左侧把手排序、搜索过滤、删除（确认）；未在输入框里时 ⌘V 直接新建一条（见 DevToolboxWindow.handle）
 private struct NotepadTool: View {
     let store: NotepadStore
+    @Environment(\.devLanguageRaw) private var languageRaw
 
     @State private var query = ""
     @State private var pendingDelete: NotepadNote?
@@ -1260,23 +1349,25 @@ private struct NotepadTool: View {
     /// 列表里点红色闹钟 → 确认是否已处理
     @State private var confirmingHandled: NotepadNote?
 
+    private func tr(_ key: String) -> String { AppLanguage.localized(key, languageRaw: languageRaw) }
+
     var body: some View {
         let notes = store.filtered(query)
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                TextField(AppLanguage.localized("搜索记事本"), text: $query)
+                TextField(tr("搜索记事本"), text: $query)
                     .textFieldStyle(.roundedBorder)
                 Button {
                     openEditor(nil)
                 } label: {
-                    Label(AppLanguage.localized("新增"), systemImage: "plus")
+                    Label(tr("新增"), systemImage: "plus")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
 
             if notes.isEmpty {
-                Text(AppLanguage.localized(query.isEmpty ? "还没有记录：点「新增」，或直接 ⌘V 粘贴新建" : "没有匹配的记录"))
+                Text(tr(query.isEmpty ? "还没有记录：点「新增」，或直接 ⌘V 粘贴新建" : "没有匹配的记录"))
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity)
@@ -1299,18 +1390,18 @@ private struct NotepadTool: View {
             Spacer(minLength: 0)
         }
         .padding(14)
-        .alert(AppLanguage.localized("这条提醒处理完了？"), isPresented: Binding(
+        .alert(tr("这条提醒处理完了？"), isPresented: Binding(
             get: { confirmingHandled != nil }, set: { if !$0 { confirmingHandled = nil } }
         ), presenting: confirmingHandled) { note in
-            Button(AppLanguage.localized("已处理")) { store.markHandled(note.id) }
-            Button(AppLanguage.localized("取消"), role: .cancel) {}
+            Button(tr("已处理")) { store.markHandled(note.id) }
+            Button(tr("取消"), role: .cancel) {}
         } message: { note in
             Text(note.text)
         }
         // alert 里只能放单行 TextField，多行输入用 sheet + TextEditor
         .sheet(isPresented: $showEditor) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(AppLanguage.localized(editingID == nil ? "新增记录" : "编辑记录"))
+                Text(tr(editingID == nil ? "新增记录" : "编辑记录"))
                     .font(.headline)
                 TextEditor(text: $draft)
                     .font(.system(size: 13))
@@ -1320,7 +1411,7 @@ private struct NotepadTool: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
                     .frame(width: 420, height: 160)
                 HStack(spacing: 8) {
-                    Toggle(AppLanguage.localized("提醒时间"), isOn: $remindOn)
+                    Toggle(tr("提醒时间"), isOn: $remindOn)
                         .toggleStyle(.checkbox)
                     if remindOn {
                         DatePicker("", selection: $remindAt, displayedComponents: [.date, .hourAndMinute])
@@ -1329,12 +1420,12 @@ private struct NotepadTool: View {
                     }
                 }
                 HStack {
-                    Text(AppLanguage.localized("⌘↩ 保存")).font(.caption).foregroundStyle(.tertiary)
+                    Text(tr("⌘↩ 保存")).font(.caption).foregroundStyle(.tertiary)
                     Spacer()
-                    Button(AppLanguage.localized("取消"), role: .cancel) { showEditor = false }
+                    Button(tr("取消"), role: .cancel) { showEditor = false }
                         .keyboardShortcut(.cancelAction)
                     // 回车留给换行，保存用 ⌘↩
-                    Button(AppLanguage.localized("保存")) { saveDraft(); showEditor = false }
+                    Button(tr("保存")) { saveDraft(); showEditor = false }
                         .keyboardShortcut(.return, modifiers: .command)
                         .buttonStyle(.borderedProminent)
                 }
@@ -1344,19 +1435,19 @@ private struct NotepadTool: View {
         // alert 放不了勾选框，删除确认也用 sheet
         .sheet(item: $pendingDelete) { note in
             VStack(alignment: .leading, spacing: 10) {
-                Text(AppLanguage.localized("删除这条记录？")).font(.headline)
+                Text(tr("删除这条记录？")).font(.headline)
                 Text(note.text)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(4)
                     .frame(width: 360, alignment: .leading)
-                Toggle(AppLanguage.localized("永久删除（不勾选则只标记删除线）"), isOn: $deletePermanently)
+                Toggle(tr("永久删除（不勾选则只标记删除线）"), isOn: $deletePermanently)
                     .toggleStyle(.checkbox)
                 HStack {
                     Spacer()
-                    Button(AppLanguage.localized("取消"), role: .cancel) { pendingDelete = nil }
+                    Button(tr("取消"), role: .cancel) { pendingDelete = nil }
                         .keyboardShortcut(.cancelAction)
-                    Button(AppLanguage.localized("删除"), role: .destructive) {
+                    Button(tr("删除"), role: .destructive) {
                         store.remove(note.id, permanently: deletePermanently)
                         pendingDelete = nil
                     }
@@ -1430,7 +1521,7 @@ private struct NotepadTool: View {
             }
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
-            .help(AppLanguage.localized("编辑"))
+            .help(tr("编辑"))
             Button {
                 deletePermanently = false   // 每次默认不勾选
                 pendingDelete = note
@@ -1439,7 +1530,7 @@ private struct NotepadTool: View {
             }
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
-            .help(AppLanguage.localized("删除"))
+            .help(tr("删除"))
         }
         .padding(.horizontal, 6)
         .frame(height: 32)

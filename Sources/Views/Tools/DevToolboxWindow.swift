@@ -14,7 +14,7 @@ final class DevToolboxWindow: NSObject, NSWindowDelegate {
     private let tool: DevToolbox
     let state: DevToolboxPanelState
 
-    private var keyMonitor: Any?
+    private nonisolated(unsafe) var keyMonitor: Any?
     private(set) var previousAppPID: pid_t?
 
     /// 常驻模式：失焦不收起（用户要求）。关闭途径：esc / 再按一次快捷键 / 窗口关闭按钮
@@ -24,8 +24,7 @@ final class DevToolboxWindow: NSObject, NSWindowDelegate {
         // 默认选中用户排序的第一个工具，而不是写死 JSON
         let first = tool.order.first ?? DevTool.allCases.first!
         state = DevToolboxPanelState(selected: first)
-        let hosting = NSHostingController(rootView: DevToolboxPanelView(tool: tool, state: state)
-                    .environment(\.locale, Locale(identifier: AppLanguage.stored.localeIdentifier)))
+        let hosting = NSHostingController(rootView: DevToolboxPanelView(tool: tool, state: state))
         hosting.sizingOptions = []   // 由窗口决定尺寸，别让 SwiftUI 反向拟合
         let panel = NSPanel(contentViewController: hosting)
         panel.title = AppLanguage.localized("开发者工具箱")
@@ -53,6 +52,12 @@ final class DevToolboxWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    deinit {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+    }
+
     // MARK: - 显示 / 隐藏
 
     var isVisible: Bool { window.isVisible }
@@ -69,6 +74,8 @@ final class DevToolboxWindow: NSObject, NSWindowDelegate {
         previousAppPID = frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier
             ? nil : frontmost?.processIdentifier
 
+        // 同步最新界面语言到窗口标题（防止切语言后保留旧标题）
+        window.title = AppLanguage.localized("开发者工具箱")
         // 刻意不调 NSApp.activate：非激活面板自己能拿键盘焦点，激活会把主窗口拽到前台
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
@@ -106,10 +113,10 @@ final class DevToolboxWindow: NSObject, NSWindowDelegate {
 
     // MARK: - 键盘
 
-    /// 返回 true 表示按键已消费。esc 收起、↑↓ 切工具、⌘⇧] / ⌘⇧[ 前后切换
+    /// 返回 true 表示按键已消费。esc 收起、↑↓ 切工具、⌘V 在记事本页新建记录
     @discardableResult
     func handle(_ event: NSEvent) -> Bool {
-        guard event.window === window, window.isVisible else { return false }
+        guard event.window === window, window.isVisible, window.attachedSheet == nil else { return false }
 
         // 输入框编辑中的按键交给输入框（esc 除外）
         let editing = window.firstResponder is NSTextView

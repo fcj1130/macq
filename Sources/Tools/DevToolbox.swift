@@ -183,8 +183,11 @@ final class DevToolbox: ToggleableTool, PermissionReporting {
 
     /// 便签点击：弹出工具箱并定位到记事本
     func showNotepad() {
-        showPanel()
+        if panel == nil {
+            panel = DevToolboxWindow(tool: self)
+        }
         panel?.state.selected = .notepad
+        showPanel()
     }
 
     func hidePanel() {

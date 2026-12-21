@@ -34,15 +34,17 @@ final class NotepadReminder {
             return
         }
         let shown = Array(due.prefix(Self.maxCards))
+        let overflow = due.count - shown.count
+        let overflowHeight: CGFloat = overflow > 0 ? 22 : 0
         let size = NSSize(
             width: Self.cardWidth + 16,
-            height: CGFloat(shown.count) * (Self.cardHeight + 8) - 8 + 16
+            height: CGFloat(shown.count) * (Self.cardHeight + 8) - 8 + 16 + overflowHeight
         )
         let panel = self.panel ?? StickyPanel(size: size)
         self.panel = panel
         panel.setContentSize(size)
         panel.set(
-            rootView: StickyList(notes: shown, overflow: due.count - shown.count,
+            rootView: StickyList(notes: shown, overflow: overflow,
                                  onOpen: { [weak self] id in self?.onOpen?(id) },
                                  onHandle: { [weak self] id in self?.store.markHandled(id) }),
             size: size
@@ -102,9 +104,9 @@ final class StickyPanel: NSPanel {
         }
     }
 
-    /// 屏幕右上角（菜单栏下方），多显示器用主屏
+    /// 屏幕右上角（菜单栏下方），多显示器用主屏（无焦点时兜底首屏）
     func positionTopRight() {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         let visible = screen.visibleFrame
         setFrameOrigin(NSPoint(x: visible.maxX - frame.width - 16,
                                y: visible.maxY - frame.height - 16))
