@@ -457,6 +457,7 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
                     self.phase = .ready
                     self.indexedAt = Date()
                     self.startWatching(since: snapshot.eventId)
+                    self.palette?.refreshCurrentQuery()
                 }
             } else {
                 DispatchQueue.main.async {
@@ -531,6 +532,7 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
                 self.phase = .ready
                 self.indexedAt = Date()
                 self.startWatching(since: scanStartEventId)
+                self.palette?.refreshCurrentQuery()
             }
         }
     }

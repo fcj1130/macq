@@ -179,6 +179,14 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
 
     // MARK: 搜索
 
+    /// 索引加载或重建就绪后，若浮窗正开着且有查询/筛选，立即用新索引刷新当前结果。
+    func refreshCurrentQuery() {
+        guard isVisible else { return }
+        let trimmed = state.query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty || state.filter != nil else { return }
+        queryChanged(state.query, keepSelection: true, immediate: true)
+    }
+
     func filterChanged(_ filter: SearchFileType?) {
         state.filter = filter
         queryChanged(state.query, keepSelection: false, immediate: true)

@@ -297,6 +297,15 @@ MainActor.assumeIsolated {
     check(texts.contains("全部") && texts.contains("应用") && texts.contains("Excel"),
           "弹框渲染出类型筛选条（全部 / 应用 / Excel）")
 
+    // 6b) 切换搜索结果后（如改词或切类型芯片），列表必须刷新为新结果而不是复用旧行
+    state.query = "Installer"
+    state.filter = .app
+    state.results = store.search("Installer", filter: .app, limit: 20)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    let updatedTexts = ocr(render(palette)!, "搜索浮窗切换结果").joined(separator: " ")
+    check(updatedTexts.contains("Installer.dmg") && !updatedTexts.contains("MyReport"),
+          "切换查询与类型后列表立即刷新为新结果（不残留旧行）")
+
     // 7) 保留的旧结果里，文件可能已经被删掉
     let window = SearchPaletteWindow(search: tool)
     window.activate(SearchHit(path: root.appendingPathComponent("gone.txt").path,

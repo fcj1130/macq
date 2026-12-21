@@ -105,7 +105,6 @@ struct SearchPaletteView: View {
             if !state.query.isEmpty {
                 Button {
                     state.query = ""
-                    onQueryChange("")
                     focused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
@@ -137,6 +136,7 @@ struct SearchPaletteView: View {
             .padding(.horizontal, 18)
             .padding(.bottom, 10)
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func filterChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -189,13 +189,17 @@ struct SearchPaletteView: View {
               : AppLanguage.localized("手动重建整个文件索引"))
     }
 
+    private var isIdleQuery: Bool {
+        state.query.trimmingCharacters(in: .whitespaces).isEmpty && state.filter == nil
+    }
+
     // MARK: 结果
 
     private var results: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    if state.query.isEmpty && state.filter == nil {
+                    if isIdleQuery {
                         hint(appearsWhenIdle)
                     } else if state.results.isEmpty {
                         hint(search.phase.isBusy
@@ -204,13 +208,13 @@ struct SearchPaletteView: View {
                     } else {
                         ForEach(Array(state.results.enumerated()), id: \.element.id) { index, hit in
                             row(hit, selected: index == state.selected)
-                                .id(index)
+                                .id(hit.id)
                                 .contentShape(Rectangle())
                                 // 单击只选中，双击才打开（双击时单击也会先选中，无副作用）
                                 .simultaneousGesture(TapGesture(count: 2).onEnded { onActivate(hit) })
-                                .simultaneousGesture(TapGesture(count: 1).onEnded { state.selected = index })
+                                .simultaneousGesture(TapGesture(count: 1).onEnded { select(hit) })
                                 // 右键先把选中行挪到鼠标下，否则高亮还停在上一次点的行上
-                                .overlay(RightClickDetector { state.selected = index })
+                                .overlay(RightClickDetector { select(hit) })
                                 .contextMenu {
                                     // 菜单顶部写明作用于哪个文件，杜绝"到底删/开的是哪个"
                                     Button(hit.name) {}.disabled(true)
@@ -227,8 +231,16 @@ struct SearchPaletteView: View {
                 .padding(.vertical, 6)
             }
             .onChange(of: state.scrollTick) { _, _ in
-                withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(state.selected, anchor: .center) }
+                guard state.results.indices.contains(state.selected) else { return }
+                let targetID = state.results[state.selected].id
+                withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(targetID, anchor: .center) }
             }
+        }
+    }
+
+    private func select(_ hit: SearchHit) {
+        if let pos = state.results.firstIndex(where: { $0.id == hit.id }) {
+            state.selected = pos
         }
     }
 
@@ -314,7 +326,7 @@ struct SearchPaletteView: View {
             } else if search.phase.isBusy {
                 ProgressView().controlSize(.small)
                 Text(search.phaseText)
-            } else if state.query.isEmpty && state.filter == nil {
+            } else if isIdleQuery {
                 Text(search.indexSummary)
             } else {
                 Text("\(state.results.count) " + AppLanguage.localized("个结果"))

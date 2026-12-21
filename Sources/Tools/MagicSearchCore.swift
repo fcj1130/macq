@@ -676,6 +676,7 @@ final class SearchIndex {
         let required = query.signature
         let needles = query.include.map { Array($0.utf8) }
         let excluded = query.exclude.map { Array($0.utf8) }
+        let extensionNeedles: [[UInt8]] = filterByExtension ? extensionFilter.map { Array($0.utf8) } : []
 
         foldedBlob.withUnsafeBufferPointer { bytes in
             foldedOffsets.withUnsafeBufferPointer { offsets in
@@ -684,7 +685,7 @@ final class SearchIndex {
                     let start = Int(offsets[slot])
                     let end = Int(offsets[slot + 1])
                     if excluded.contains(where: { contains(bytes, start, end, $0) }) { continue }
-                    if filterByExtension, !matchesExtension(bytes, start, end, extensionFilter) { continue }
+                    if filterByExtension, !matchesExtension(bytes, start, end, extensionNeedles) { continue }
 
                     var tier = 0
                     var matched = true
@@ -861,20 +862,26 @@ final class SearchIndex {
         }
     }
 
-    /// 名字是否以某个受筛扩展名结尾（ext:pdf / type:code 直接在字节缓冲上判，不查记录）
+    /// 名字是否以某个受筛扩展名结尾（ext:pdf / type:code 直接在字节缓冲上判，预转为字节数组零分配）
     private func matchesExtension(_ bytes: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int,
-                                   _ extensions: Set<String>) -> Bool {
+                                   _ extensions: [[UInt8]]) -> Bool {
+        let len = end - start
+        guard len > 1 else { return false }
+        let lastByte = bytes[end - 1]
         for ext in extensions {
-            let need = ext.utf8.count
-            guard end - start > need, bytes[end - need - 1] == UInt8(ascii: ".") else { continue }
-            var offset = 0
+            let need = ext.count
+            guard need > 0,
+                  len > need,
+                  lastByte == ext[need - 1],
+                  bytes[end - need - 1] == UInt8(ascii: ".")
+            else { continue }
             var same = true
-            for byte in ext.utf8 {
-                if bytes[end - need + offset] != byte {
+            let base = end - need
+            for offset in 0..<(need - 1) {
+                if bytes[base + offset] != ext[offset] {
                     same = false
                     break
                 }
-                offset += 1
             }
             if same { return true }
         }
