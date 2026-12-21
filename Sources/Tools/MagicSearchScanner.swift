@@ -323,7 +323,10 @@ enum SearchIndexCache {
                       let flags = reader.u8(),
                       let size = reader.u64(),
                       let modified = reader.u64(),
-                      let created = reader.u64()
+                      let created = reader.u64(),
+                      Int(nameIndex) < names.count,
+                      Int(parentIndex) < parents.count,
+                      Int(extensionIndex) < extensions.count
                 else { return nil }
                 records.append(SearchRecord(nameIndex: nameIndex, parentIndex: parentIndex,
                                             extensionIndex: extensionIndex, flags: flags,

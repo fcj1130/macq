@@ -124,9 +124,12 @@ final class SearchStore: @unchecked Sendable {
             }
         }
 
-        // 锁外收集新增项（目录自身 + 非 package 目录的完整子树），超过阈值改走异步重建
+        // 锁外收集新增项（目录自身 + 非 package 目录的完整子树），超过阈值改走异步重建。
+        // 同批次同时收到父目录与深层子文件事件时按 (parent, name) 去重，并记录新扫子树前缀以防跨批次重复。
         let maxIncrementalEntries = 20_000
         var collected: [ScannedEntry] = []
+        var seen: Set<String> = []
+        var addedSubtrees: [String] = []
         for url in additions {
             let remaining = maxIncrementalEntries - collected.count
             guard remaining > 0,
@@ -135,11 +138,20 @@ final class SearchStore: @unchecked Sendable {
                                                             excluded: excluded,
                                                             maxEntries: remaining)
             else { return -1 }
-            collected.append(contentsOf: batch)
+            if batch.first?.isDirectory == true {
+                addedSubtrees.append(url.path)
+            }
+            for entry in batch {
+                let key = entry.parent + "\0" + entry.name
+                if seen.insert(key).inserted {
+                    collected.append(entry)
+                }
+            }
         }
 
         lock.lock(); defer { lock.unlock() }
-        index.removeRecords(entries: vanished, subtreePrefixes: missing)
+        let prefixesToClean = addedSubtrees.isEmpty ? missing : (missing + addedSubtrees)
+        index.removeRecords(entries: vanished, subtreePrefixes: prefixesToClean)
         for entry in collected {
             index.add(
                 name: entry.name,
@@ -244,6 +256,8 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
     private let doubleTap = ModifierDoubleTapMonitor()
     private let watcher = FSEventsWatcher()
     private let queue = DispatchQueue(label: "com.mymy.macq.magicsearch.index", qos: .utility)
+    /// 专用串行写盘队列：确保定时异步落盘、重建落盘与退出同步落盘严格有序，互不覆盖，也不被扫盘阻塞退出
+    private let persistQueue = DispatchQueue(label: "com.mymy.macq.magicsearch.persist", qos: .utility)
     private let logger = Logger(subsystem: "com.mymy.macq", category: "magicsearch")
 
     private var scanGeneration = 0
@@ -252,10 +266,12 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
     private var changeWorkItem: DispatchWorkItem?
     /// 当前已装载到内存的索引对应的 includeLibrary 配置，用于关闭后改配置再开启时触发重建
     private var loadedIncludeLibrary: Bool?
+    /// 内存索引当前对应的最新 FSEvents 水位线，用于关闭开关后再开启时无缝补发停用期间的变更
+    private var lastEventId: FSEventStreamEventId?
     /// 增量刷新成功后的最新水位线（尚未与内存索引成对落盘）
     private var dirtyEventId: FSEventStreamEventId?
     private var persistWorkItem: DispatchWorkItem?
-    private var terminateObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var terminateObserver: NSObjectProtocol?
 
     init(settings: ToolSettings? = nil) {
         let settings = settings ?? ToolSettings(tool: "magicSearch", schema: 1)
@@ -279,6 +295,12 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
         sync()
     }
 
+    deinit {
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
+        }
+    }
+
     // MARK: 开关
 
     private func sync() {
@@ -290,7 +312,8 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
                 if loadedIncludeLibrary != includeLibrary {
                     rebuild()
                 } else {
-                    startWatching()
+                    let resumeFrom = lastEventId ?? FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+                    startWatching(since: resumeFrom)
                 }
             }
         } else {
@@ -404,6 +427,7 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
                     guard let self, self.enabled, self.scanGeneration == generation else { return }
                     store.install(snapshot.index)
                     self.loadedIncludeLibrary = expectedIncludeLibrary
+                    self.lastEventId = snapshot.eventId
                     self.dirtyEventId = nil
                     self.refreshStats()
                     self.phase = .ready
@@ -437,6 +461,7 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
         let includeLibrary = self.includeLibrary
         let options = SearchScanOptions(roots: roots, includeLibrary: includeLibrary)
         let store = self.store
+        let persistQueue = self.persistQueue
         let logger = self.logger
         // 记下扫描开始时的位置：扫完从这里接上，扫描期间发生的变动也能补到
         let scanStartEventId = FSEventsGetCurrentEventId()
@@ -457,16 +482,25 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
 
             guard !flag.isCancelled else { return }
             index.prepareForSearch()
-            try? SearchIndexCache.save(index,
-                                       to: SearchIndexCache.defaultURL,
-                                       includeLibrary: includeLibrary,
-                                       eventId: scanStartEventId)
+            let snapshot = SearchIndexSnapshot(
+                records: index.records,
+                names: index.names.strings,
+                parents: index.parents.strings,
+                extensions: index.extensions.strings
+            )
+            persistQueue.sync {
+                try? SearchIndexCache.save(snapshot,
+                                           to: SearchIndexCache.defaultURL,
+                                           includeLibrary: includeLibrary,
+                                           eventId: scanStartEventId)
+            }
             logger.info("索引重建完成：\(index.recordCount) 条，用时 \(Date().timeIntervalSince(started), privacy: .public) 秒")
 
             DispatchQueue.main.async {
                 guard let self, self.enabled, self.scanGeneration == generation else { return }
                 store.install(index)
                 self.loadedIncludeLibrary = includeLibrary
+                self.lastEventId = scanStartEventId
                 self.dirtyEventId = nil
                 self.refreshStats()
                 self.phase = .ready
@@ -533,6 +567,7 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
                 if added < 0 {
                     self.rebuild()
                 } else {
+                    self.lastEventId = watermark
                     self.dirtyEventId = watermark
                     self.schedulePersist()
                     self.refreshStats()
@@ -559,9 +594,9 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
         guard let eventId = dirtyEventId else { return }
         dirtyEventId = nil
         let snapshot = store.snapshot()
-        let includeLibrary = self.includeLibrary
+        let includeLibrary = self.loadedIncludeLibrary ?? self.includeLibrary
         let cacheURL = SearchIndexCache.defaultURL
-        queue.async {
+        persistQueue.async {
             try? SearchIndexCache.save(snapshot,
                                        to: cacheURL,
                                        includeLibrary: includeLibrary,
@@ -569,17 +604,23 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
         }
     }
 
-    /// 进程退出前同步原子落盘（只拷贝已有内存快照，耗时几百毫秒以内），保证重启零丢失。
+    /// 进程退出前同步原子落盘（串行到 persistQueue，避免被在途旧写盘覆盖，也不被扫盘阻塞退出）。
     func persistNowIfDirty() {
         persistWorkItem?.cancel()
         persistWorkItem = nil
-        guard let eventId = dirtyEventId else { return }
+        currentCancel?.cancel()
+        let eventId = dirtyEventId
         dirtyEventId = nil
-        let snapshot = store.snapshot()
-        try? SearchIndexCache.save(snapshot,
-                                   to: SearchIndexCache.defaultURL,
-                                   includeLibrary: includeLibrary,
-                                   eventId: eventId)
+        let snapshot = eventId != nil ? store.snapshot() : nil
+        let includeLibrary = self.loadedIncludeLibrary ?? self.includeLibrary
+        let cacheURL = SearchIndexCache.defaultURL
+        persistQueue.sync {
+            guard let eventId, let snapshot else { return }
+            try? SearchIndexCache.save(snapshot,
+                                       to: cacheURL,
+                                       includeLibrary: includeLibrary,
+                                       eventId: eventId)
+        }
     }
 
     // MARK: 搜索窗口

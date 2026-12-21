@@ -178,7 +178,7 @@ MainActor.assumeIsolated {
     check(!noFolder.isEmpty && noFolder.allSatisfy { !$0.isDirectory },
           "!type:folder 正确排除目录")
 
-    // 5g) 缓存 v2：eventId 与 includeLibrary 配置一致性
+    // 5g) 缓存 v2：eventId 与 includeLibrary 配置一致性 + 越界槽位防崩溃
     let v2CacheURL = root.appendingPathComponent("index-v2-test.bin")
     do {
         try SearchIndexCache.save(store.snapshot(), to: v2CacheURL, includeLibrary: true, eventId: 987_654)
@@ -186,9 +186,35 @@ MainActor.assumeIsolated {
         let mismatchedSnap = SearchIndexCache.loadSnapshot(from: v2CacheURL, expectedIncludeLibrary: false)
         check(matchedSnap?.eventId == 987_654, "缓存 v2 原子还原 eventId（\(matchedSnap?.eventId ?? 0)）")
         check(mismatchedSnap == nil, "includeLibrary 配置不匹配时拒绝加载旧缓存")
+
+        // 构造含越界 nameIndex 的损坏快照，验证 loadSnapshot 安全拒绝
+        let badRecord = SearchRecord(nameIndex: 999_999, parentIndex: 0, extensionIndex: 0,
+                                     flags: 0, size: 0, modified: 0, created: 0)
+        let corruptSnap = SearchIndexSnapshot(records: [badRecord], names: ["a.txt"], parents: ["/tmp"], extensions: ["txt"])
+        let corruptURL = root.appendingPathComponent("index-v2-corrupt.bin")
+        try SearchIndexCache.save(corruptSnap, to: corruptURL, includeLibrary: false, eventId: 1)
+        check(SearchIndexCache.loadSnapshot(from: corruptURL) == nil, "越界槽位的损坏缓存被安全拒绝")
     } catch {
         check(false, "缓存 v2 写入失败：\(error)")
     }
+
+    // 5g-2) 同批次与跨批次嵌套新建目录不产生重复记录
+    let nestedDir = root.appendingPathComponent("nested-same-batch", isDirectory: true)
+    let nestedFile = nestedDir.appendingPathComponent("sub/nested-unique.txt")
+    try? manager.createDirectory(at: nestedFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    manager.createFile(atPath: nestedFile.path, contents: Data("n".utf8))
+    _ = store.apply([nestedDir.path, nestedFile.path], roots: [root.path], skipHidden: true)
+    check(store.search("nested-unique.txt", limit: 10).count == 1,
+          "同批次同时上报父目录与深层子文件不产生重复记录（实际 \(store.search("nested-unique.txt", limit: 10).count) 条）")
+
+    let crossDir = root.appendingPathComponent("nested-cross-batch", isDirectory: true)
+    let crossFile = crossDir.appendingPathComponent("sub/cross-unique.txt")
+    try? manager.createDirectory(at: crossFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    manager.createFile(atPath: crossFile.path, contents: Data("x".utf8))
+    _ = store.apply([crossFile.path], roots: [root.path], skipHidden: true)
+    _ = store.apply([crossDir.path], roots: [root.path], skipHidden: true)
+    check(store.search("cross-unique.txt", limit: 10).count == 1,
+          "跨批次先子文件后父目录不产生重复记录（实际 \(store.search("cross-unique.txt", limit: 10).count) 条）")
 
     // 5h) in: 过滤在大库中不被范围外名字桶截断漏结果
     let bigIndex = SearchIndex()
