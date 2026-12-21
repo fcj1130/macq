@@ -74,19 +74,40 @@ final class SearchStore: @unchecked Sendable {
         var missing: [String] = []
         var packageCache: [String: Bool] = [:]
 
+        let normalizedRoots = roots.map { root in
+            let resolved = canonicalPath(URL(fileURLWithPath: root))
+            return resolved.count > 1 && resolved.hasSuffix("/") ? String(resolved.dropLast()) : resolved
+        }
+
+        func isWithinRoots(_ dir: String) -> Bool {
+            guard !normalizedRoots.isEmpty else { return true }
+            return normalizedRoots.contains { dir == $0 || dir.hasPrefix($0 + "/") }
+        }
+
         for path in changes {
             if !excluded.isEmpty,
                excluded.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) { continue }
-            if skipHidden, SearchScanner.hasHiddenComponent(path: path, under: roots) { continue }
+            if skipHidden, SearchScanner.hasHiddenComponent(path: path, under: normalizedRoots) { continue }
+
+            let url = URL(fileURLWithPath: path)
+            let resolvedSelf = canonicalPath(url)
+            let trimmedSelf = resolvedSelf.count > 1 && resolvedSelf.hasSuffix("/") ? String(resolvedSelf.dropLast()) : resolvedSelf
+
+            // FSEvents 经常上报扫描根目录本身（如 /Users/xxx、/Applications）：
+            // 绝不能取它的父目录（/Users 或 /），否则会把整个主目录当成新目录反复重扫导致死循环！
+            if normalizedRoots.contains(trimmedSelf) {
+                directories.insert(trimmedSelf)
+                continue
+            }
 
             // 枚举器给出的路径是解析过符号链接的（/tmp → /private/tmp），这里必须对齐。
             // 只能解析**父目录**：已经删掉的文件路径 resolvingSymlinksInPath 不再解析符号链接。
-            let url = URL(fileURLWithPath: path)
             let resolvedParent = canonicalPath(url.deletingLastPathComponent())
+            guard isWithinRoots(resolvedParent) else { continue }
             if !excluded.isEmpty,
                excluded.contains(where: { resolvedParent == $0 || resolvedParent.hasPrefix($0 + "/") }) { continue }
-            if skipHidden, SearchScanner.hasHiddenComponent(path: resolvedParent, under: roots) { continue }
-            if SearchScanner.isInsidePackage(directory: resolvedParent, under: roots, cache: &packageCache) { continue }
+            if skipHidden, SearchScanner.hasHiddenComponent(path: resolvedParent, under: normalizedRoots) { continue }
+            if SearchScanner.isInsidePackage(directory: resolvedParent, under: normalizedRoots, cache: &packageCache) { continue }
 
             let resolved = resolvedParent.hasSuffix("/") ? resolvedParent + url.lastPathComponent
                                                           : resolvedParent + "/" + url.lastPathComponent
@@ -243,6 +264,8 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
     private(set) var indexedCount = 0
     private(set) var indexBytes = 0
     private(set) var indexedAt: Date?
+    /// FSEvents 丢事件或单次变动过大时置 true，提示用户可手动点「重建索引」，不再后台自动反复全量重建
+    private(set) var needsManualRebuild = false
     private(set) var triggerFailure: String?
     private(set) var trusted = SystemPermissions.trusted
     private(set) var listenAccess = SystemPermissions.listenAccess
@@ -429,6 +452,7 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
                     self.loadedIncludeLibrary = expectedIncludeLibrary
                     self.lastEventId = snapshot.eventId
                     self.dirtyEventId = nil
+                    self.needsManualRebuild = false
                     self.refreshStats()
                     self.phase = .ready
                     self.indexedAt = Date()
@@ -456,6 +480,7 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
         persistWorkItem?.cancel()
         persistWorkItem = nil
         dirtyEventId = nil
+        needsManualRebuild = false
         phase = .scanning(0)
 
         let includeLibrary = self.includeLibrary
@@ -526,17 +551,17 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
     private func collect(_ paths: [String], needsRescan: Bool = false) {
         guard enabled, phase == .ready else { return }
         if needsRescan {
-            // FSEvents 丢了事件（队列溢出 / 内核丢弃），增量已经不可信
-            logger.error("FSEvents 事件丢失，改为整体重建")
-            rebuild()
+            // 不再后台自动全量重建（避免大盘长时间扫盘打扰），仅标记提示用户按需手动点「重建索引」
+            pendingChanges.removeAll()
+            needsManualRebuild = true
+            logger.notice("FSEvents 事件溢出，已暂停本批增量，等待用户手动重建索引")
             return
         }
         pendingChanges.formUnion(paths)
         if pendingChanges.count > 4000 {
-            // 停机久了会一次性补发海量事件，增量不划算
             pendingChanges.removeAll()
-            logger.notice("待处理变更超过 4000 条，改为整体重建")
-            rebuild()
+            needsManualRebuild = true
+            logger.notice("待处理变更超过 4000 条，跳过自动全量重建，等待用户手动重建索引")
             return
         }
         changeWorkItem?.cancel()
@@ -565,7 +590,9 @@ final class MagicSearch: ToggleableTool, PermissionReporting {
             DispatchQueue.main.async {
                 guard let self, self.enabled, self.scanGeneration == generation else { return }
                 if added < 0 {
-                    self.rebuild()
+                    // 单批变动太大时不自动全量重建（防止循环扫盘），标记待手动重建
+                    self.needsManualRebuild = true
+                    self.logger.notice("本批增量变更过大，已跳过自动重建，等待用户手动重建索引")
                 } else {
                     self.lastEventId = watermark
                     self.dirtyEventId = watermark

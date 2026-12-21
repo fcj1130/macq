@@ -216,6 +216,12 @@ MainActor.assumeIsolated {
     check(store.search("cross-unique.txt", limit: 10).count == 1,
           "跨批次先子文件后父目录不产生重复记录（实际 \(store.search("cross-unique.txt", limit: 10).count) 条）")
 
+    // 5g-3) FSEvents 上报根目录本身时，绝不越界扫描其父目录（防每 20 秒死循环重建）
+    let countBeforeRootEvent = store.stats.records
+    let rootEventResult = store.apply([root.path], roots: [root.path], skipHidden: true)
+    check(rootEventResult == 0 && store.stats.records == countBeforeRootEvent,
+          "上报根目录本身不越界扫描父目录，也不误触发重建（返回 \(rootEventResult)，条数 \(countBeforeRootEvent) → \(store.stats.records)）")
+
     // 5h) in: 过滤在大库中不被范围外名字桶截断漏结果
     let bigIndex = SearchIndex()
     for i in 0..<2500 {
@@ -247,6 +253,7 @@ MainActor.assumeIsolated {
     let texts = ocr(render(palette)!, "搜索浮窗").joined(separator: " ")
     check(texts.contains("report"), "结果列表渲染出文件名")
     check(texts.contains("结果"), "底栏显示结果数量")
+    check(texts.contains("重建索引"), "弹框渲染出手动「重建索引」按钮")
 
     // 7) 保留的旧结果里，文件可能已经被删掉
     let window = SearchPaletteWindow(search: tool)

@@ -108,9 +108,43 @@ struct SearchPaletteView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            rebuildButton
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
+    }
+
+    private var rebuildButton: some View {
+        Button {
+            search.rebuild()
+            focused = true
+        } label: {
+            HStack(spacing: 4) {
+                if search.phase.isBusy {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                Text(AppLanguage.localized("重建索引"))
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(search.needsManualRebuild ? Color.orange : Color.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(search.needsManualRebuild
+                          ? Color.orange.opacity(0.14)
+                          : Color.primary.opacity(0.06))
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!search.enabled || search.phase.isBusy)
+        .help(search.needsManualRebuild
+              ? AppLanguage.localized("检测到大量文件变动，点击手动重建索引")
+              : AppLanguage.localized("手动重建整个文件索引"))
     }
 
     // MARK: 结果

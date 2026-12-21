@@ -497,3 +497,6 @@
 "影音" = "Media";
 "压缩包" = "Archives";
 "文件夹" = "Folders";
+"重建索引" = "Rebuild Index";
+"检测到大量文件变动，点击手动重建索引" = "Many file changes detected; click to rebuild index manually";
+"手动重建整个文件索引" = "Manually rebuild the entire file index";
