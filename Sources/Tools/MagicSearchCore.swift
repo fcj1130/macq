@@ -173,15 +173,19 @@ struct CSRTable {
 // MARK: - 文件类型分组
 
 enum SearchFileType: String, CaseIterable, Identifiable {
-    case doc, code, image, media, archive, folder
+    case app, text, excel, pdf, ppt, image, code, media, archive, folder
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .doc: return AppLanguage.localized("文档")
-        case .code: return AppLanguage.localized("代码")
+        case .app: return AppLanguage.localized("应用")
+        case .text: return AppLanguage.localized("文本文档")
+        case .excel: return AppLanguage.localized("Excel")
+        case .pdf: return AppLanguage.localized("PDF")
+        case .ppt: return AppLanguage.localized("PPT")
         case .image: return AppLanguage.localized("图片")
+        case .code: return AppLanguage.localized("代码")
         case .media: return AppLanguage.localized("影音")
         case .archive: return AppLanguage.localized("压缩包")
         case .folder: return AppLanguage.localized("文件夹")
@@ -190,9 +194,13 @@ enum SearchFileType: String, CaseIterable, Identifiable {
 
     var systemImage: String {
         switch self {
-        case .doc: return "doc.text"
-        case .code: return "chevron.left.forwardslash.chevron.right"
+        case .app: return "app.fill"
+        case .text: return "doc.text"
+        case .excel: return "tablecells"
+        case .pdf: return "doc.richtext"
+        case .ppt: return "rectangle.stack"
         case .image: return "photo"
+        case .code: return "chevron.left.forwardslash.chevron.right"
         case .media: return "play.rectangle"
         case .archive: return "archivebox"
         case .folder: return "folder"
@@ -204,16 +212,20 @@ enum SearchFileType: String, CaseIterable, Identifiable {
         func fill(_ type: SearchFileType, _ extensions: String) {
             for ext in extensions.split(separator: " ") { map[String(ext)] = type }
         }
-        fill(.doc, "txt md markdown rtf pdf doc docx pages xls xlsx numbers ppt pptx key csv epub")
+        fill(.app, "dmg exe")
+        fill(.text, "txt md markdown rtf doc docx pages log epub")
+        fill(.excel, "xls xlsx xlsm xlsb csv tsv numbers")
+        fill(.pdf, "pdf")
+        fill(.ppt, "ppt pptx key")
         fill(.code, "swift m mm h hpp c cc cpp cs rs go py rb php java kt kts scala js jsx ts tsx vue svelte json yaml yml toml ini conf xml sql sh zsh bash fish lua pl r dart ex exs erl hs clj")
         fill(.image, "png jpg jpeg gif bmp tiff tif heic heif webp svg ico raw dng psd ai sketch fig")
         fill(.media, "mp3 m4a aac wav flac aiff ogg mp4 mov m4v avi mkv wmv flv webm")
-        fill(.archive, "zip rar 7z tar gz bz2 xz zst dmg iso pkg tgz")
+        fill(.archive, "zip rar 7z tar gz bz2 xz zst iso pkg tgz")
         return map
     }()
 
     private static let extensionsByType: [SearchFileType: Set<String>] = {
-        var result: [SearchFileType: Set<String>] = [:]
+        var result: [SearchFileType: Set<String>] = [.app: ["app"]]
         for (ext, type) in table { result[type, default: []].insert(ext) }
         return result
     }()
@@ -221,8 +233,39 @@ enum SearchFileType: String, CaseIterable, Identifiable {
     /// 这一类包含哪些扩展名（搜索时直接在名字后缀上比对，不必逐条记录查表）
     var extensions: Set<String> { Self.extensionsByType[self] ?? [] }
 
-    static func match(extension ext: String, isDirectory: Bool) -> SearchFileType? {
-        if isDirectory { return .folder }
+    /// 解析 `type:` 关键字（兼容旧的 `doc`、`dir` 以及常用别名）
+    static func resolveAlias(_ raw: Substring) -> [SearchFileType] {
+        switch raw {
+        case "doc", "docs", "document":
+            return [.text, .excel, .pdf, .ppt]
+        case "txt", "text", "word":
+            return [.text]
+        case "xls", "xlsx", "sheet", "excel":
+            return [.excel]
+        case "pdf":
+            return [.pdf]
+        case "ppt", "pptx", "slide", "slides":
+            return [.ppt]
+        case "app", "application", "apps":
+            return [.app]
+        case "folder", "dir", "directory":
+            return [.folder]
+        default:
+            if let type = SearchFileType(rawValue: String(raw)) {
+                return [type]
+            }
+            return []
+        }
+    }
+
+    static func isAppBundle(_ name: String) -> Bool {
+        guard name.utf8.count > 4 else { return false }
+        let suffix = name.suffix(4)
+        return suffix.caseInsensitiveCompare(".app") == .orderedSame
+    }
+
+    static func match(name: String, extension ext: String, isDirectory: Bool) -> SearchFileType? {
+        if isDirectory { return isAppBundle(name) ? .app : .folder }
         return table[ext]
     }
 }
@@ -243,6 +286,8 @@ struct SearchQuery {
     var excludedScopes: [String] = []
     var directoriesOnly = false
     var excludeDirectories = false
+    /// 界面芯片选中的类型筛选（与输入框里的 type: 各自独立且取交集，避免改输入框）
+    var filter: SearchFileType?
     /// 有词元带 / 时，除了名字还要匹配完整路径
     var wholePath = false
     var signature = NameSignature()
@@ -253,11 +298,12 @@ struct SearchQuery {
             || !extensions.isEmpty || !excludedExtensions.isEmpty
             || !types.isEmpty || !excludedTypes.isEmpty
             || !scopes.isEmpty || !excludedScopes.isEmpty
-            || directoriesOnly || excludeDirectories
+            || directoriesOnly || excludeDirectories || filter != nil
     }
 
-    init(raw: String) {
+    init(raw: String, filter: SearchFileType? = nil) {
         self.raw = raw
+        self.filter = filter
         var terms: [String] = []
 
         for rawWord in raw.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
@@ -284,21 +330,15 @@ struct SearchQuery {
             }
             if folded.hasPrefix("type:") {
                 for item in folded.dropFirst(5).split(separator: ",") {
-                    if item == "folder" || item == "dir" {
-                        if negated {
-                            excludeDirectories = true
-                        } else {
-                            // 放进 types 而不是强置 directoriesOnly，支持 type:doc,folder 并集查询
-                            types.insert(.folder)
-                        }
-                        continue
-                    }
-                    if let type = SearchFileType(rawValue: String(item)) {
-                        if negated {
+                    let resolved = SearchFileType.resolveAlias(item)
+                    guard !resolved.isEmpty else { continue }
+                    if negated {
+                        for type in resolved {
+                            if type == .folder { excludeDirectories = true }
                             excludedTypes.insert(type)
-                        } else {
-                            types.insert(type)
                         }
+                    } else {
+                        for type in resolved { types.insert(type) }
                     }
                 }
                 continue
@@ -579,19 +619,28 @@ final class SearchIndex {
         )
     }
 
-    func search(_ raw: String, limit: Int) -> [SearchHit] {
-        let query = SearchQuery(raw: raw)
+    func search(_ raw: String, filter: SearchFileType? = nil, limit: Int) -> [SearchHit] {
+        let query = SearchQuery(raw: raw, filter: filter)
         guard query.isActive else { return [] }
 
         ensureFoldedBlob()
         let table = ensureCSR()
         let scopeFilter = buildParentScopeFilter(scopes: query.scopes, excludedScopes: query.excludedScopes)
 
-        // 仅在不包含 .folder 并集时，才可在名字层直接按扩展名预筛
-        let includesFolderType = query.types.contains(.folder)
+        // 仅在不包含 .folder 并集时，才可在名字层直接按扩展名（含 .app）预筛
+        let includesFolderType = query.types.contains(.folder) || query.filter == .folder
         var extensionFilter = query.extensions
         if !query.types.isEmpty, !includesFolderType {
             for type in query.types { extensionFilter.formUnion(type.extensions) }
+        }
+        if let filter = query.filter, filter != .folder {
+            if extensionFilter.isEmpty {
+                extensionFilter = filter.extensions
+            } else {
+                extensionFilter.formIntersection(filter.extensions)
+                // 芯片筛选与显式 ext:/type: 扩展名无交集时可直接短路返回空
+                if extensionFilter.isEmpty { return [] }
+            }
         }
         let filterByExtension = !extensionFilter.isEmpty && !includesFolderType
 
@@ -611,7 +660,7 @@ final class SearchIndex {
         }
 
         // 1) 名字层：签名预筛 + 字节子串。唯一名字只有记录数的三分之一，
-        //    且整轮循环零字符串分配。有记录级附加过滤（in:/!in:/目录/排除类型）时不提前截断名字桶，
+        //    且整轮循环零字符串分配。有记录级附加过滤（in:/!in:/目录/排除类型/芯片）时不提前截断名字桶，
         //    防止范围外的重名/无关文件名把桶塞满导致目标目录的结果被漏掉。
         let hasExtraRecordFilter = scopeFilter != nil
             || query.directoriesOnly
@@ -620,6 +669,7 @@ final class SearchIndex {
             || !query.excludedExtensions.isEmpty
             || !query.excludePaths.isEmpty
             || includesFolderType
+            || query.filter != nil
         let bucketCap = hasExtraRecordFilter ? Int.max : max(limit * 16, 4096)
 
         var buckets: [[Int]] = [[], [], [], []]   // 1000 / 800 / 600 / 0
@@ -688,7 +738,7 @@ final class SearchIndex {
                          scopeFilter: ParentScopeFilter?) -> SearchHit? {
         if record.isDeleted { return nil }
         if query.directoriesOnly, !record.isDirectory { return nil }
-        if query.excludeDirectories, record.isDirectory { return nil }
+        if query.excludeDirectories, record.isDirectory, !SearchFileType.isAppBundle(name) { return nil }
 
         let parentSlot = Int(record.parentIndex)
         if let scopeFilter {
@@ -713,17 +763,23 @@ final class SearchIndex {
         }
 
         let ext = extensions.string(record.extensionIndex)
-        if !query.extensions.isEmpty, !query.extensions.contains(ext) { return nil }
-        if !query.excludedExtensions.isEmpty, query.excludedExtensions.contains(ext) { return nil }
-
-        if !query.types.isEmpty {
-            guard let type = SearchFileType.match(extension: ext, isDirectory: record.isDirectory),
-                  query.types.contains(type)
-            else { return nil }
+        if !query.extensions.isEmpty {
+            let effectiveExt = (record.isDirectory && SearchFileType.isAppBundle(name)) ? "app" : ext
+            if !query.extensions.contains(effectiveExt) { return nil }
         }
-        if !query.excludedTypes.isEmpty,
-           let type = SearchFileType.match(extension: ext, isDirectory: record.isDirectory),
-           query.excludedTypes.contains(type) {
+        if !query.excludedExtensions.isEmpty {
+            let effectiveExt = (record.isDirectory && SearchFileType.isAppBundle(name)) ? "app" : ext
+            if query.excludedExtensions.contains(effectiveExt) { return nil }
+        }
+
+        let matchedType = SearchFileType.match(name: name, extension: ext, isDirectory: record.isDirectory)
+        if let filter = query.filter {
+            guard matchedType == filter else { return nil }
+        }
+        if !query.types.isEmpty {
+            guard let matchedType, query.types.contains(matchedType) else { return nil }
+        }
+        if !query.excludedTypes.isEmpty, let matchedType, query.excludedTypes.contains(matchedType) {
             return nil
         }
 

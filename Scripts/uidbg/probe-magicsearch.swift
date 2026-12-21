@@ -222,6 +222,46 @@ MainActor.assumeIsolated {
     check(rootEventResult == 0 && store.stats.records == countBeforeRootEvent,
           "上报根目录本身不越界扫描父目录，也不误触发重建（返回 \(rootEventResult)，条数 \(countBeforeRootEvent) → \(store.stats.records)）")
 
+    // 5g-4) 类型筛选芯片：应用(.app/.dmg/.exe) / 文本文档 / Excel / PDF / 文件夹（不含 .app）
+    let excelFile = root.appendingPathComponent("alpha/budget-2026.xlsx")
+    let pptFile = root.appendingPathComponent("alpha/roadmap.pptx")
+    let dmgFile = root.appendingPathComponent("alpha/Installer.dmg")
+    let exeFile = root.appendingPathComponent("alpha/ToolSetup.exe")
+    manager.createFile(atPath: excelFile.path, contents: Data("x".utf8))
+    manager.createFile(atPath: pptFile.path, contents: Data("p".utf8))
+    manager.createFile(atPath: dmgFile.path, contents: Data("d".utf8))
+    manager.createFile(atPath: exeFile.path, contents: Data("e".utf8))
+    _ = store.apply([excelFile.path, pptFile.path, dmgFile.path, exeFile.path], roots: [root.path], skipHidden: true)
+
+    let appFilterHits = store.search("", filter: .app, limit: 20)
+    let appNames = Set(appFilterHits.map(\.name))
+    check(appNames == ["Sample.app", "Installer.dmg", "ToolSetup.exe"],
+          "空关键词 + 应用筛选精准命中 .app/.dmg/.exe（\(appFilterHits.map(\.name))）")
+    check(!store.search("", filter: .archive, limit: 20).contains { $0.name == "Installer.dmg" },
+          ".dmg 归入应用后不再混入压缩包筛选")
+    let folderFilterHits = store.search("", filter: .folder, limit: 50)
+    check(!folderFilterHits.isEmpty && folderFilterHits.allSatisfy { !$0.name.hasSuffix(".app") },
+          "文件夹筛选排除 .app 应用包（共 \(folderFilterHits.count) 个目录）")
+    let excelFilterHits = store.search("", filter: .excel, limit: 20)
+    check(excelFilterHits.count == 1 && excelFilterHits[0].name == "budget-2026.xlsx",
+          "Excel 筛选精准命中 .xlsx（\(excelFilterHits.map(\.name))）")
+    let excelWithKeyword = store.search("2026", filter: .excel, limit: 20)
+    check(excelWithKeyword.count == 1 && excelWithKeyword[0].name == "budget-2026.xlsx",
+          "关键词 + Excel 筛选组合生效")
+    let textFilterHits = store.search("", filter: .text, limit: 50)
+    check(textFilterHits.contains { $0.name == "report.txt" } && !textFilterHits.contains { $0.name == "report.pdf" },
+          "文本文档筛选命中 txt/md 且不混入 pdf")
+    let pdfFilterHits = store.search("", filter: .pdf, limit: 20)
+    check(!pdfFilterHits.isEmpty && pdfFilterHits.allSatisfy { $0.name.lowercased().hasSuffix(".pdf") },
+          "PDF 筛选只出 .pdf 文件（\(pdfFilterHits.count) 条）")
+    let pptFilterHits = store.search("", filter: .ppt, limit: 20)
+    check(pptFilterHits.count == 1 && pptFilterHits[0].name == "roadmap.pptx",
+          "PPT 筛选精准命中 .pptx")
+    check(store.search("type:excel", limit: 20).contains { $0.name == "budget-2026.xlsx" },
+          "type:excel 文本语法同步可用")
+    check(store.search("type:app", limit: 20).contains { $0.name == "Sample.app" },
+          "type:app 文本语法同步可用")
+
     // 5h) in: 过滤在大库中不被范围外名字桶截断漏结果
     let bigIndex = SearchIndex()
     for i in 0..<2500 {
@@ -254,6 +294,8 @@ MainActor.assumeIsolated {
     check(texts.contains("report"), "结果列表渲染出文件名")
     check(texts.contains("结果"), "底栏显示结果数量")
     check(texts.contains("重建索引"), "弹框渲染出手动「重建索引」按钮")
+    check(texts.contains("全部") && texts.contains("应用") && texts.contains("Excel"),
+          "弹框渲染出类型筛选条（全部 / 应用 / Excel）")
 
     // 7) 保留的旧结果里，文件可能已经被删掉
     let window = SearchPaletteWindow(search: tool)

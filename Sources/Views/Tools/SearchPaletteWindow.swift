@@ -42,6 +42,7 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
             state: state,
             search: search,
             onQueryChange: { text in MainActor.assumeIsolated { box.value?.queryChanged(text) } },
+            onFilterChange: { filter in MainActor.assumeIsolated { box.value?.filterChanged(filter) } },
             onActivate: { hit in MainActor.assumeIsolated { box.value?.activate(hit, reveal: false) } },
             onReveal: { hit in MainActor.assumeIsolated { box.value?.activate(hit, reveal: true) } },
             onCopyPath: { hit in MainActor.assumeIsolated { box.value?.copyPath(hit) } }
@@ -99,9 +100,9 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
         window.orderFrontRegardless()
         logger.info("唤起魔法搜索窗口")
 
-        // 保留上次的查询、结果和选中项，再次唤起能接着看；
+        // 保留上次的查询、筛选、结果和选中项，再次唤起能接着看；
         // 同时后台静默重搜一遍，免得显示的是几小时前的旧结果。
-        if !state.query.isEmpty {
+        if !state.query.isEmpty || state.filter != nil {
             queryChanged(state.query, keepSelection: true)
         }
     }
@@ -178,24 +179,31 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
 
     // MARK: 搜索
 
-    func queryChanged(_ text: String, keepSelection: Bool = false) {
+    func filterChanged(_ filter: SearchFileType?) {
+        state.filter = filter
+        queryChanged(state.query, keepSelection: false, immediate: true)
+    }
+
+    func queryChanged(_ text: String, keepSelection: Bool = false, immediate: Bool = false) {
         generation += 1
         let current = generation
         let trimmed = text.trimmingCharacters(in: .whitespaces)
+        let activeFilter = state.filter
 
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty || activeFilter != nil else {
+            queryWorkItem?.cancel()
             state.results = []
             state.selected = 0
             state.elapsed = 0
             return
         }
 
-        // 50ms 防抖：连续打字时只搜最后一个词，否则每个字符都排队抢索引锁
+        // 打字 50ms 防抖；点击类型芯片时 0ms 立即响应
         queryWorkItem?.cancel()
         let store = self.store
         let item = DispatchWorkItem { [weak self] in
             let started = DispatchTime.now().uptimeNanoseconds
-            let hits = store.search(trimmed, limit: 200)
+            let hits = store.search(trimmed, filter: activeFilter, limit: 200)
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -212,7 +220,11 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
             }
         }
         queryWorkItem = item
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05, execute: item)
+        if immediate {
+            DispatchQueue.global(qos: .userInitiated).async(execute: item)
+        } else {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05, execute: item)
+        }
     }
 
     // MARK: 动作

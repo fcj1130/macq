@@ -7,6 +7,8 @@ import SwiftUI
 @Observable
 final class SearchPaletteState {
     var query = ""
+    /// 类型筛选芯片：nil 表示「全部」
+    var filter: SearchFileType? = nil
     var results: [SearchHit] = []
     var selected = 0
     var elapsed: Double = 0
@@ -49,6 +51,7 @@ struct SearchPaletteView: View {
     @Bindable var state: SearchPaletteState
     let search: MagicSearch
     var onQueryChange: (String) -> Void
+    var onFilterChange: (SearchFileType?) -> Void = { _ in }
     var onActivate: (SearchHit) -> Void
     var onReveal: (SearchHit) -> Void
     var onCopyPath: (SearchHit) -> Void
@@ -60,6 +63,7 @@ struct SearchPaletteView: View {
     var body: some View {
         VStack(spacing: 0) {
             searchField
+            filterBar
             Divider()
             results
             Divider()
@@ -112,7 +116,45 @@ struct SearchPaletteView: View {
             rebuildButton
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+    }
+
+    // MARK: 类型筛选
+
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                filterChip(title: AppLanguage.localized("全部"), selected: state.filter == nil) {
+                    onFilterChange(nil)
+                }
+                ForEach(SearchFileType.allCases) { type in
+                    filterChip(title: type.title, selected: state.filter == type) {
+                        onFilterChange(type)
+                    }
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 10)
+        }
+    }
+
+    private func filterChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            focused = true
+        } label: {
+            Text(title)
+                .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Color.white : Color.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(selected ? Color.accentColor : Color.primary.opacity(0.06))
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     private var rebuildButton: some View {
@@ -153,7 +195,7 @@ struct SearchPaletteView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    if state.query.isEmpty {
+                    if state.query.isEmpty && state.filter == nil {
                         hint(appearsWhenIdle)
                     } else if state.results.isEmpty {
                         hint(search.phase.isBusy
@@ -254,9 +296,11 @@ struct SearchPaletteView: View {
     }
 
     private func icon(for hit: SearchHit) -> String {
-        if hit.isDirectory { return "folder.fill" }
-        let ext = SearchIndex.extensionOf(hit.name)
-        return SearchFileType.match(extension: ext, isDirectory: false)?.systemImage ?? "doc"
+        let ext = hit.isDirectory ? "" : SearchIndex.extensionOf(hit.name)
+        if let matched = SearchFileType.match(name: hit.name, extension: ext, isDirectory: hit.isDirectory) {
+            return matched == .folder ? "folder.fill" : matched.systemImage
+        }
+        return "doc"
     }
 
     // MARK: 底栏
@@ -270,7 +314,7 @@ struct SearchPaletteView: View {
             } else if search.phase.isBusy {
                 ProgressView().controlSize(.small)
                 Text(search.phaseText)
-            } else if state.query.isEmpty {
+            } else if state.query.isEmpty && state.filter == nil {
                 Text(search.indexSummary)
             } else {
                 Text("\(state.results.count) " + AppLanguage.localized("个结果"))

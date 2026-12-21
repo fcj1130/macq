@@ -34,9 +34,9 @@ final class SearchStore: @unchecked Sendable {
     private let lock = NSLock()
     private var index = SearchIndex()
 
-    func search(_ text: String, limit: Int) -> [SearchHit] {
+    func search(_ text: String, filter: SearchFileType? = nil, limit: Int) -> [SearchHit] {
         lock.lock(); defer { lock.unlock() }
-        return index.search(text, limit: limit)
+        return index.search(text, filter: filter, limit: limit)
     }
 
     func install(_ newIndex: SearchIndex) {

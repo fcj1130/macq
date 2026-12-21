@@ -492,6 +492,12 @@
 "已复制路径" = "Path copied";
 "文件已不存在" = "File no longer exists";
 "文档" = "Documents";
+"全部" = "All";
+"应用" = "Apps";
+"文本文档" = "Text Docs";
+"Excel" = "Excel";
+"PDF" = "PDF";
+"PPT" = "PPT";
 "代码" = "Code";
 "图片" = "Images";
 "影音" = "Media";
