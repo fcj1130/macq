@@ -55,6 +55,8 @@ struct SearchPaletteView: View {
 
     @FocusState private var focused: Bool
 
+    private static let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+
     var body: some View {
         VStack(spacing: 0) {
             searchField
@@ -68,11 +70,14 @@ struct SearchPaletteView: View {
         .onChange(of: state.presentation) { _, value in
             focused = true
             // 再次唤出时把上次的查询全选：既能看到上次搜的是什么，
-            // 直接打字又能整段替换掉。加个序号校验，免得窗口已经收起
-            // 还去对别处的第一响应者发 selectAll。
+            // 直接打字又能整段替换掉。同时校验窗口仍可见且聚焦，避免已收起时误发给别处。
             let current = value
             DispatchQueue.main.async {
-                guard state.presentation == current else { return }
+                guard state.presentation == current,
+                      search.isPaletteVisible,
+                      focused,
+                      NSApp.keyWindow?.firstResponder is NSTextView
+                else { return }
                 NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
             }
         }
@@ -87,7 +92,7 @@ struct SearchPaletteView: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            TextField("搜索文件…", text: $state.query)
+            TextField(AppLanguage.localized("搜索文件…"), text: $state.query)
                 .textFieldStyle(.plain)
                 .font(.system(size: 20, weight: .regular))
                 .focused($focused)
@@ -210,7 +215,7 @@ struct SearchPaletteView: View {
 
     private func parentPath(_ hit: SearchHit) -> String {
         let parent = (hit.path as NSString).deletingLastPathComponent
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = Self.homePath
         return parent.hasPrefix(home) ? "~" + parent.dropFirst(home.count) : parent
     }
 
@@ -248,10 +253,5 @@ struct SearchPaletteView: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-    }
-
-    private var currentHit: SearchHit? {
-        guard state.results.indices.contains(state.selected) else { return state.results.first }
-        return state.results[state.selected]
     }
 }

@@ -179,12 +179,12 @@ enum SearchFileType: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .doc: return "文档"
-        case .code: return "代码"
-        case .image: return "图片"
-        case .media: return "影音"
-        case .archive: return "压缩包"
-        case .folder: return "文件夹"
+        case .doc: return AppLanguage.localized("文档")
+        case .code: return AppLanguage.localized("代码")
+        case .image: return AppLanguage.localized("图片")
+        case .media: return AppLanguage.localized("影音")
+        case .archive: return AppLanguage.localized("压缩包")
+        case .folder: return AppLanguage.localized("文件夹")
         }
     }
 
@@ -231,19 +231,29 @@ enum SearchFileType: String, CaseIterable, Identifiable {
 
 struct SearchQuery {
     var include: [String] = []
+    /// 仅匹配文件名的排除词（不含 /）
     var exclude: [String] = []
+    /// 含 / 的排除词：在完整路径上匹配
+    var excludePaths: [String] = []
     var extensions: Set<String> = []
+    var excludedExtensions: Set<String> = []
     var types: Set<SearchFileType> = []
+    var excludedTypes: Set<SearchFileType> = []
     var scopes: [String] = []
+    var excludedScopes: [String] = []
     var directoriesOnly = false
+    var excludeDirectories = false
     /// 有词元带 / 时，除了名字还要匹配完整路径
     var wholePath = false
     var signature = NameSignature()
     var raw = ""
 
     var isActive: Bool {
-        !include.isEmpty || !exclude.isEmpty || !extensions.isEmpty || !types.isEmpty
-            || !scopes.isEmpty || directoriesOnly
+        !include.isEmpty || !exclude.isEmpty || !excludePaths.isEmpty
+            || !extensions.isEmpty || !excludedExtensions.isEmpty
+            || !types.isEmpty || !excludedTypes.isEmpty
+            || !scopes.isEmpty || !excludedScopes.isEmpty
+            || directoriesOnly || excludeDirectories
     }
 
     init(raw: String) {
@@ -251,7 +261,7 @@ struct SearchQuery {
         var terms: [String] = []
 
         for rawWord in raw.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
-            var word = rawWord.lowercased()
+            var word = String(rawWord)
             var negated = false
             if word.hasPrefix("!") {
                 negated = true
@@ -263,34 +273,65 @@ struct SearchQuery {
             if folded.hasPrefix("ext:") {
                 for item in folded.dropFirst(4).split(separator: ",") {
                     let ext = item.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                    if !ext.isEmpty { extensions.insert(ext) }
+                    guard !ext.isEmpty else { continue }
+                    if negated {
+                        excludedExtensions.insert(ext)
+                    } else {
+                        extensions.insert(ext)
+                    }
                 }
                 continue
             }
             if folded.hasPrefix("type:") {
                 for item in folded.dropFirst(5).split(separator: ",") {
                     if item == "folder" || item == "dir" {
-                        directoriesOnly = true
+                        if negated {
+                            excludeDirectories = true
+                        } else {
+                            // 放进 types 而不是强置 directoriesOnly，支持 type:doc,folder 并集查询
+                            types.insert(.folder)
+                        }
                         continue
                     }
-                    if let type = SearchFileType(rawValue: String(item)) { types.insert(type) }
+                    if let type = SearchFileType(rawValue: String(item)) {
+                        if negated {
+                            excludedTypes.insert(type)
+                        } else {
+                            types.insert(type)
+                        }
+                    }
                 }
                 continue
             }
             if folded.hasPrefix("in:") {
-                var scope = String(folded.dropFirst(3))
+                var scope = String(word.dropFirst(3))
                 if scope.hasPrefix("~") {
-                    scope = (scope as NSString).expandingTildeInPath.lowercased()
+                    scope = (scope as NSString).expandingTildeInPath
                 }
-                while scope.hasSuffix("/") { scope.removeLast() }
-                if !scope.isEmpty { scopes.append(scope) }
+                if scope.hasPrefix("/") {
+                    scope = Self.resolveScopePath(scope)
+                }
+                scope = SearchIndex.fold(scope)
+                while scope.count > 1, scope.hasSuffix("/") { scope.removeLast() }
+                if !scope.isEmpty {
+                    if negated {
+                        excludedScopes.append(scope)
+                    } else {
+                        scopes.append(scope)
+                    }
+                }
                 continue
             }
 
+            let foldedTerm = SearchIndex.fold(word)
             if negated {
-                exclude.append(folded)
+                if foldedTerm.contains("/") {
+                    excludePaths.append(foldedTerm)
+                } else {
+                    exclude.append(foldedTerm)
+                }
             } else {
-                terms.append(folded)
+                terms.append(foldedTerm)
             }
         }
 
@@ -313,6 +354,29 @@ struct SearchQuery {
         }
     }
 
+    /// 对绝对路径的 `in:` 范围解析 macOS 顶层符号链接（如 /tmp → /private/tmp），对齐索引路径。
+    private static func resolveScopePath(_ path: String) -> String {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        if realpath(path, &buffer) != nil {
+            return String(cString: buffer)
+        }
+        // 路径本身可能不存在（或用户输入小写），尝试解析顶层常见符号链接
+        for prefix in ["/tmp", "/var", "/etc"] {
+            if path == prefix || path.hasPrefix(prefix + "/") {
+                return "/private" + path
+            }
+        }
+        return path
+    }
+
+    /// 带路径边界的范围匹配：in:~/Downloads 不会误命中 ~/Downloads-backup
+    static func matchesScope(_ loweredPath: String, scope: String) -> Bool {
+        if scope == "/" { return loweredPath.hasPrefix("/") }
+        if scope.hasPrefix("/") {
+            return loweredPath == scope || loweredPath.hasPrefix(scope + "/")
+        }
+        return loweredPath.contains("/" + scope + "/") || loweredPath.hasSuffix("/" + scope)
+    }
 }
 
 // MARK: - 结果
@@ -329,14 +393,10 @@ struct SearchHit: Identifiable {
 
     var modifiedText: String {
         guard let modified else { return "" }
-        return Self.formatter.string(from: modified)
+        let c = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: modified)
+        return String(format: "%04d-%02d-%02d %02d:%02d",
+                      c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
     }
-
-    private static let formatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter
-    }()
 
     static func sizeText(_ bytes: UInt64) -> String {
         if bytes < 1024 { return "\(bytes) B" }
@@ -403,10 +463,31 @@ final class SearchIndex {
         csr = nil
     }
 
+    /// 统一大小写与 Unicode NFC 折叠：
+    /// macOS 文件系统返回的重音/韩文等文件名可能是 NFD 分解形式，而键盘输入为 NFC；
+    /// 仅在含非 ASCII 字节时做 NFC 规范化，纯 ASCII 走快路径，零额外开销。
+    static func fold(_ text: String) -> String {
+        var hasUpperASCII = false
+        var hasNonASCII = false
+        for byte in text.utf8 {
+            if byte >= 0x80 {
+                hasNonASCII = true
+                break
+            }
+            if byte >= 65 && byte <= 90 {
+                hasUpperASCII = true
+            }
+        }
+        if hasNonASCII {
+            return text.precomposedStringWithCanonicalMapping.lowercased()
+        }
+        return hasUpperASCII ? text.lowercased() : text
+    }
+
     private func internName(_ name: String) -> UInt32 {
         let identifier = names.intern(name)
         if Int(identifier) == signatures.count {
-            signatures.append(NameSignature(folded: name.lowercased()))
+            signatures.append(NameSignature(folded: Self.fold(name)))
         }
         return identifier
     }
@@ -452,6 +533,12 @@ final class SearchIndex {
 
     func invalidateCSR() { csr = nil }
 
+    /// 在后台线程预先构建搜索所需的字节缓冲与倒排表，避免首次搜索时持锁卡顿。
+    func prepareForSearch() {
+        ensureFoldedBlob()
+        _ = ensureCSR()
+    }
+
     // MARK: 读
 
     private func ensureCSR() -> CSRTable {
@@ -461,37 +548,80 @@ final class SearchIndex {
         return table
     }
 
+    /// 预筛父目录池：O(parents) 一次性算好每个 parentSlot 是否命中 `in:` / `!in:`，
+    /// 展开记录时 O(1) 整数查表，不用对每条候选记录拼路径字符串再 lowercased()。
+    private struct ParentScopeFilter {
+        let hasIncludeScopes: Bool
+        let includedParents: [Bool]
+        let excludedParents: [Bool]
+    }
+
+    private func buildParentScopeFilter(scopes: [String], excludedScopes: [String]) -> ParentScopeFilter? {
+        guard !scopes.isEmpty || !excludedScopes.isEmpty else { return nil }
+        let count = parents.count
+        var included = [Bool](repeating: false, count: scopes.isEmpty ? 0 : count)
+        var excluded = [Bool](repeating: false, count: excludedScopes.isEmpty ? 0 : count)
+        for (slot, parent) in parents.strings.enumerated() {
+            let lowered = Self.fold(parent)
+            if !excludedScopes.isEmpty,
+               excludedScopes.contains(where: { SearchQuery.matchesScope(lowered, scope: $0) }) {
+                excluded[slot] = true
+            }
+            if !scopes.isEmpty,
+               scopes.contains(where: { SearchQuery.matchesScope(lowered, scope: $0) }) {
+                included[slot] = true
+            }
+        }
+        return ParentScopeFilter(
+            hasIncludeScopes: !scopes.isEmpty,
+            includedParents: included,
+            excludedParents: excluded
+        )
+    }
+
     func search(_ raw: String, limit: Int) -> [SearchHit] {
         let query = SearchQuery(raw: raw)
         guard query.isActive else { return [] }
 
         ensureFoldedBlob()
         let table = ensureCSR()
-        // 候选上限要留够余量：带 in: 过滤时，最好的那批名字可能全在范围外，
-        // 桶被截断就会漏结果（limit 200 时 cap = 1600）
-        let cap = max(limit * 8, 512)
+        let scopeFilter = buildParentScopeFilter(scopes: query.scopes, excludedScopes: query.excludedScopes)
 
+        // 仅在不包含 .folder 并集时，才可在名字层直接按扩展名预筛
+        let includesFolderType = query.types.contains(.folder)
         var extensionFilter = query.extensions
-        if !query.types.isEmpty {
+        if !query.types.isEmpty, !includesFolderType {
             for type in query.types { extensionFilter.formUnion(type.extensions) }
         }
-        let filterByExtension = !extensionFilter.isEmpty
+        let filterByExtension = !extensionFilter.isEmpty && !includesFolderType
 
-        // 只剩目录/位置条件（没有名字或扩展名可用）以及路径片段查询：逐条记录扫，够了就停
+        // 只剩目录/位置/排除条件（没有名字或扩展名可用于名字层预筛）以及路径片段查询：逐条记录扫
         if query.wholePath || (query.include.isEmpty && !filterByExtension) {
+            let scanCap = query.wholePath ? max(limit * 16, 4096) : max(limit * 8, 512)
             var hits: [SearchHit] = []
-            hits.reserveCapacity(cap)
+            hits.reserveCapacity(min(scanCap, 4096))
             for record in records where !record.isDeleted {
-                if let hit = makeHit(record, name: names.string(record.nameIndex), tier: 0, query: query) {
+                if let hit = makeHit(record, name: names.string(record.nameIndex), tier: 0,
+                                     query: query, scopeFilter: scopeFilter) {
                     hits.append(hit)
-                    if hits.count >= cap { break }
+                    if hits.count >= scanCap { break }
                 }
             }
             return Array(hits.sorted(by: Self.rankBefore).prefix(limit))
         }
 
         // 1) 名字层：签名预筛 + 字节子串。唯一名字只有记录数的三分之一，
-        //    而且整轮循环没有字符串分配，宽泛查询也不会卡。
+        //    且整轮循环零字符串分配。有记录级附加过滤（in:/!in:/目录/排除类型）时不提前截断名字桶，
+        //    防止范围外的重名/无关文件名把桶塞满导致目标目录的结果被漏掉。
+        let hasExtraRecordFilter = scopeFilter != nil
+            || query.directoriesOnly
+            || query.excludeDirectories
+            || !query.excludedTypes.isEmpty
+            || !query.excludedExtensions.isEmpty
+            || !query.excludePaths.isEmpty
+            || includesFolderType
+        let bucketCap = hasExtraRecordFilter ? Int.max : max(limit * 16, 4096)
+
         var buckets: [[Int]] = [[], [], [], []]   // 1000 / 800 / 600 / 0
         let required = query.signature
         let needles = query.include.map { Array($0.utf8) }
@@ -522,7 +652,7 @@ final class SearchIndex {
                     if !matched { continue }
 
                     let bucket = tier == 1000 ? 0 : (tier == 800 ? 1 : (tier == 600 ? 2 : 3))
-                    if buckets[bucket].count < cap { buckets[bucket].append(slot) }
+                    if buckets[bucket].count < bucketCap { buckets[bucket].append(slot) }
                 }
             }
         }
@@ -537,7 +667,8 @@ final class SearchIndex {
                 let name = names.strings[slot]
                 for ordinal in table.slice(for: UInt32(slot)) {
                     let record = records[Int(ordinal)]
-                    if let hit = makeHit(record, name: name, tier: tiers[index], query: query) {
+                    if let hit = makeHit(record, name: name, tier: tiers[index],
+                                         query: query, scopeFilter: scopeFilter) {
                         hits.append(hit)
                         if hits.count >= limit { break }
                     }
@@ -550,39 +681,77 @@ final class SearchIndex {
     }
 
     /// 记录级过滤 + 拼路径。只有进最终结果的那几百条才会走到这里。
-    private func makeHit(_ record: SearchRecord, name: String, tier: Int, query: SearchQuery) -> SearchHit? {
+    private func makeHit(_ record: SearchRecord,
+                         name: String,
+                         tier: Int,
+                         query: SearchQuery,
+                         scopeFilter: ParentScopeFilter?) -> SearchHit? {
         if record.isDeleted { return nil }
         if query.directoriesOnly, !record.isDirectory { return nil }
+        if query.excludeDirectories, record.isDirectory { return nil }
+
+        let parentSlot = Int(record.parentIndex)
+        if let scopeFilter {
+            // 父目录本身就在排除范围内 → 子项直接 O(1) 淘汰
+            if !scopeFilter.excludedParents.isEmpty,
+               parentSlot < scopeFilter.excludedParents.count,
+               scopeFilter.excludedParents[parentSlot] {
+                return nil
+            }
+            // in:scope 表示「在该目录里面」：仅匹配父目录在 scope 内的子项，O(1) 淘汰范围外记录
+            if scopeFilter.hasIncludeScopes,
+               parentSlot < scopeFilter.includedParents.count,
+               !scopeFilter.includedParents[parentSlot] {
+                return nil
+            }
+        }
+
         if !query.exclude.isEmpty {
             // 名字分支已在字节缓冲里筛过，这里兜住「只给排除词」这类查询
-            let lowered = name.lowercased()
+            let lowered = Self.fold(name)
             if query.exclude.contains(where: { lowered.contains($0) }) { return nil }
         }
 
         let ext = extensions.string(record.extensionIndex)
         if !query.extensions.isEmpty, !query.extensions.contains(ext) { return nil }
+        if !query.excludedExtensions.isEmpty, query.excludedExtensions.contains(ext) { return nil }
+
         if !query.types.isEmpty {
             guard let type = SearchFileType.match(extension: ext, isDirectory: record.isDirectory),
                   query.types.contains(type)
             else { return nil }
         }
+        if !query.excludedTypes.isEmpty,
+           let type = SearchFileType.match(extension: ext, isDirectory: record.isDirectory),
+           query.excludedTypes.contains(type) {
+            return nil
+        }
 
         let parent = parents.string(record.parentIndex)
         let path = parent.hasSuffix("/") ? parent + name : parent + "/" + name
 
-        if !query.scopes.isEmpty {
-            let lowered = path.lowercased()
-            let matched = query.scopes.contains { scope in
-                scope.hasPrefix("/") ? lowered.hasPrefix(scope) : lowered.contains("/" + scope + "/")
+        let needsLoweredPath = !query.excludePaths.isEmpty
+            || (!query.excludedScopes.isEmpty && record.isDirectory)
+        if needsLoweredPath {
+            let lowered = Self.fold(path)
+            if !query.excludedScopes.isEmpty,
+               query.excludedScopes.contains(where: { SearchQuery.matchesScope(lowered, scope: $0) }) {
+                return nil
             }
-            if !matched { return nil }
+            if !query.excludePaths.isEmpty,
+               query.excludePaths.contains(where: { lowered.contains($0) }) {
+                return nil
+            }
         }
 
         var score = tier
         if query.wholePath {
+            let loweredPath = Self.fold(path)
+            let loweredName = Self.fold(name)
             for term in query.include {
-                if path.range(of: term, options: [.caseInsensitive, .literal]) != nil {
-                    score = max(score, 400)
+                if loweredPath.contains(term) {
+                    let lastSegment = term.split(separator: "/").last.map(String.init) ?? term
+                    score = max(score, loweredName.contains(lastSegment) ? 600 : 400)
                 } else {
                     return nil
                 }
@@ -612,23 +781,28 @@ final class SearchIndex {
     }
 
     /// 把所有唯一名字的小写 UTF-8 拼成一块连续内存，搜索时直接在上面做字节扫描。
-    /// 建一次约 0.1 秒（80 万文件 / 29 万唯一名字），之后每次查询都是纯内存读。
+    /// 增量新增唯一名字时只追加末尾新项（不再整块重建）；含非 ASCII 字节时同样走 lowercased()，
+    /// 避免 Café / Übung 等非 ASCII 大写字母与 NameSignature 不一致导致搜不到。
     private func ensureFoldedBlob() {
-        guard foldedOffsets.count != names.count + 1 else { return }
-        var blob: [UInt8] = []
-        blob.reserveCapacity(names.count * 18)
-        var offsets = [UInt32](repeating: 0, count: names.count + 1)
-        for (slot, name) in names.strings.enumerated() {
-            offsets[slot] = UInt32(blob.count)
-            if name.utf8.contains(where: { $0 >= 65 && $0 <= 90 }) {
-                blob.append(contentsOf: name.lowercased().utf8)
-            } else {
-                blob.append(contentsOf: name.utf8)
+        let targetOffsets = names.count + 1
+        guard foldedOffsets.count != targetOffsets else { return }
+
+        if foldedOffsets.isEmpty || foldedOffsets.count > targetOffsets {
+            foldedBlob.removeAll(keepingCapacity: true)
+            foldedOffsets.removeAll(keepingCapacity: true)
+            foldedBlob.reserveCapacity(names.count * 18)
+            foldedOffsets.reserveCapacity(targetOffsets)
+            foldedOffsets.append(0)
+        }
+
+        let startSlot = foldedOffsets.count - 1
+        if startSlot < names.count {
+            for slot in startSlot..<names.count {
+                let folded = Self.fold(names.strings[slot])
+                foldedBlob.append(contentsOf: folded.utf8)
+                foldedOffsets.append(UInt32(foldedBlob.count))
             }
         }
-        offsets[names.count] = UInt32(blob.count)
-        foldedBlob = blob
-        foldedOffsets = offsets
     }
 
     /// 名字是否以某个受筛扩展名结尾（ext:pdf / type:code 直接在字节缓冲上判，不查记录）
@@ -674,7 +848,7 @@ final class SearchIndex {
     }
 
     func slot(forParent parent: String) -> UInt32? {
-        parents.strings.firstIndex(of: parent).map(UInt32.init)
+        parents.slot(of: parent)
     }
 }
 

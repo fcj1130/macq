@@ -21,10 +21,11 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
     private let store: SearchStore
     let state: SearchPaletteState
 
-    private var keyMonitor: Any?
+    private nonisolated(unsafe) var keyMonitor: Any?
     private var generation = 0
     private var queryWorkItem: DispatchWorkItem?
     private var toastWorkItem: DispatchWorkItem?
+    private var unhideWorkItem: DispatchWorkItem?
     /// 第一次唤出才居中，之后沿用用户拖到的位置
     private var hasPositioned = false
     var onFocusLost: (() -> Void)?
@@ -44,11 +45,11 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
             onActivate: { hit in MainActor.assumeIsolated { box.value?.activate(hit, reveal: false) } },
             onReveal: { hit in MainActor.assumeIsolated { box.value?.activate(hit, reveal: true) } },
             onCopyPath: { hit in MainActor.assumeIsolated { box.value?.copyPath(hit) } }
-        ))
+        ).environment(\.locale, Locale(identifier: AppLanguage.stored.localeIdentifier)))
         hosting.sizingOptions = []
 
         let panel = NSPanel(contentViewController: hosting)
-        panel.title = "魔法搜索"
+        panel.title = AppLanguage.localized("魔法搜索")
         panel.styleMask = [.titled, .closable, .resizable, .nonactivatingPanel, .fullSizeContentView]
         panel.titlebarAppearsTransparent = true
         panel.titleVisibility = .hidden
@@ -73,12 +74,23 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    deinit {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+    }
+
     // MARK: 显示 / 隐藏
 
     var isVisible: Bool { window.isVisible }
     var windowNumber: Int { window.windowNumber }
 
     func show() {
+        unhideWorkItem?.cancel()
+        unhideWorkItem = nil
+        if NSApp.isHidden {
+            NSApp.unhideWithoutActivation()
+        }
         state.presentation += 1
         state.toast = nil
 
@@ -94,34 +106,72 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
         }
     }
 
-    func hide() {
+    /// 收起浮窗。
+    /// 主动收起（Esc / 再次按热键 / 点关闭）在 `.accessory` 模式下若无其它可见用户窗口，
+    /// 调用 `NSApp.hide(nil)` 把 Key Window 交回上一个 app，并延时静默复位 `isHidden`。
+    func hide(restoreFocus: Bool = true) {
         guard window.isVisible else { return }
         queryWorkItem?.cancel()
+        window.makeFirstResponder(nil)
+        window.resignKey()
         window.orderOut(nil)
+
+        if restoreFocus,
+           PasswordPickerWindow.shouldHideAppOnDismiss(
+               policy: NSApp.activationPolicy(),
+               hasOtherVisibleWindows: hasOtherVisibleUserWindows()
+           ) {
+            NSApp.hide(nil)
+            scheduleUnhideReset()
+        }
+    }
+
+    private func hasOtherVisibleUserWindows() -> Bool {
+        NSApp.windows.contains { other in
+            other !== window
+                && other.isVisible
+                && other.level != .statusBar
+                && !String(describing: type(of: other)).contains("StatusBar")
+        }
+    }
+
+    private func scheduleUnhideReset() {
+        unhideWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.window.isVisible, NSApp.isHidden else { return }
+                NSApp.unhideWithoutActivation()
+            }
+        }
+        unhideWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
     }
 
     private func centerOnScreen() {
-        guard !hasPositioned, let screen = NSScreen.main else { return }
+        guard !hasPositioned else { return }
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        guard let visible = screen?.visibleFrame else { return }
         hasPositioned = true
-        let visible = screen.visibleFrame
         let size = window.frame.size
         window.setFrameOrigin(NSPoint(
-            x: visible.midX - size.width / 2,
-            y: visible.midY - size.height / 2 + visible.height * 0.16
+            x: (visible.midX - size.width / 2).rounded(),
+            y: (visible.midY - size.height / 2 + visible.height * 0.16).rounded()
         ))
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        hide()
+        hide(restoreFocus: true)
         onFocusLost?()
         return false
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        // 延后一拍：菜单跟踪、拖拽会短暂失焦
+        // 延后一拍：菜单跟踪、拖拽会短暂失焦；被动失焦时不强行还焦点给旧 app
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.window.isVisible, !self.window.isKeyWindow else { return }
-            self.hide()
+            guard let self, self.window.isVisible, !self.window.isKeyWindow,
+                  self.window.attachedSheet == nil
+            else { return }
+            self.hide(restoreFocus: false)
             self.onFocusLost?()
         }
     }
@@ -174,7 +224,7 @@ final class SearchPaletteWindow: NSObject, NSWindowDelegate {
             return
         }
         logger.info("打开搜索结果：\(hit.path, privacy: .public) 访达=\(reveal, privacy: .public)")
-        hide()
+        hide(restoreFocus: false)
         if reveal {
             NSWorkspace.shared.selectFile(hit.path, inFileViewerRootedAtPath: "")
         } else {

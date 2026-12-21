@@ -45,6 +45,10 @@ struct MagicSearchView: View {
                 Text(tr("组合键（至少一个 ⌘ / ⌃ / ⌥）不需要任何系统权限；双击单个修饰键需要辅助功能与输入监控权限。"))
             }
 
+            if case .doubleTap = tool.trigger, (!tool.trusted || !tool.listenAccess) {
+                permissionSection(tool)
+            }
+
             Section {
                 Toggle(tr("把 ~/Library 也纳入索引"), isOn: $tool.includeLibrary)
                 LabeledContent(tr("索引范围")) {
@@ -72,8 +76,9 @@ struct MagicSearchView: View {
                     }
                 }
                 Button(tr("打开搜索窗口")) { tool.showPalette() }
+                    .disabled(!tool.enabled)
                 Button(tr("立即重建索引"), role: .destructive) { confirmingRebuild = true }
-                    .disabled(tool.phase.isBusy)
+                    .disabled(!tool.enabled || tool.phase.isBusy)
             } header: {
                 Text(tr("状态"))
             }
