@@ -575,3 +575,11 @@
 "重试" = "Retry";
 "校验中…" = "Verifying…";
 "删除本地文件" = "Delete local file";
+
+"访达扩展受沙箱限制，「进入终端」与「新建文件」需转交 MacQ 执行，MacQ 未运行时这两项不显示。" = "The Finder extension is sandboxed; Open in Terminal and New File are delegated to MacQ and hidden when MacQ is not running.";
+"终端" = "Terminal";
+"终端（回退）" = "Terminal (fallback)";
+"%@（已卸载）" = "%@ (uninstalled)";
+"菜单项：%@ · 终端：%@ · 配置已写入 %d 处" = "Items: %@ · Terminal: %@ · Config synced to %d location(s)";
+"无" = "None";
+"无法查询扩展状态" = "Unable to query extension status";

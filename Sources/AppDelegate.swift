@@ -7,6 +7,7 @@ import os
 /// 只有放这里才能被探针编译进来验证（见 Scripts/uidbg/probe-appshell.swift）。
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let log = Logger(subsystem: "com.mymy.macq", category: "rightclick")
+    private static let renameQueue = DispatchQueue(label: "com.mymy.macq.rightclick.rename")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppShell.shared.install()
@@ -49,23 +50,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 接收访达扩展转交的请求（见 MagicRightClickCore.swift 里的 AppURL）。
-    /// 扩展是沙箱进程，自己开不了终端，只能把请求编码成 URL 交给系统，由这里执行。
+    /// 扩展是沙箱进程，自己开不了终端也写不了普通目录，只能把请求编码成 URL 交给系统，由这里执行。
     func application(_ application: NSApplication, open urls: [URL]) {
+        let tool = MagicRightClick.shared
         for url in urls {
-            guard let request = AppURL.request(from: url) else {
-                log.error("收到无法识别的 URL：\(url.absoluteString, privacy: .public)")
+            guard let request = AppURL.request(from: url, expectedToken: tool.urlToken) else {
+                log.error("收到无效或未授权的 URL：\(url.absoluteString, privacy: .public)")
+                continue
+            }
+            guard tool.enabled else {
+                log.notice("魔法右键已关闭，忽略扩展请求")
                 continue
             }
             switch request {
             case .openTerminal(let requested):
+                guard tool.openTerminal else {
+                    log.notice("「进入终端」已关闭，忽略扩展请求")
+                    continue
+                }
                 guard let folder = AppURL.existingFolder(at: requested.path) else {
                     log.error("进入终端：路径不存在或不是文件夹 \(requested.path, privacy: .public)")
                     continue
                 }
-                let terminal = MagicRightClick.shared.terminalBundleID
+                let terminal = tool.terminalBundleID
                 let ok = TerminalApp.open(folder: folder, bundleID: terminal)
                 log.notice("进入终端（来自访达扩展）目录=\(folder.path, privacy: .public) 终端=\(terminal, privacy: .public) 已发起=\(ok, privacy: .public)")
             case .newFile(let requested):
+                guard tool.newFile else {
+                    log.notice("「新建文件」已关闭，忽略扩展请求")
+                    continue
+                }
                 guard let folder = AppURL.existingFolder(at: requested.path) else {
                     log.error("新建文件：路径不存在或不是文件夹 \(requested.path, privacy: .public)")
                     continue
@@ -77,15 +91,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     continue
                 }
                 log.notice("新建文件（来自访达扩展）目录=\(folder.path, privacy: .public) 结果=\(created.path, privacy: .public)")
-                // 沙箱扩展写不了文件（实测被拒），实际建文件的是主程序——
-                // 「选中并进重命名」也必须跟着放在主程序这侧做。
-                var scriptError: NSDictionary?
-                NSAppleScript(source: RightClickPaths.renameAppleScript(for: created.path))?
-                    .executeAndReturnError(&scriptError)
-                if let scriptError {
-                    log.notice("进入重命名失败（多半是自动化授权没给，功能退回只建文件）错误=\(scriptError.description, privacy: .public)")
-                } else {
-                    log.notice("已选中并发送回车 \(created.path, privacy: .public)")
+                // 放到后台串行队列执行 AppleScript（含 delay 0.35 与可能的自动化授权弹窗），避免冻结主线程
+                let scriptSource = RightClickPaths.renameAppleScript(for: created.path)
+                let log = self.log
+                Self.renameQueue.async {
+                    var scriptError: NSDictionary?
+                    NSAppleScript(source: scriptSource)?.executeAndReturnError(&scriptError)
+                    if let scriptError {
+                        log.notice("进入重命名失败（多半是自动化授权没给，功能退回只建文件）错误=\(scriptError.description, privacy: .public)")
+                    } else {
+                        log.notice("已选中并发送回车 \(created.path, privacy: .public)")
+                    }
                 }
             }
         }

@@ -12,6 +12,7 @@ import os
 @objc(FinderRightClick)
 final class FinderRightClick: FIFinderSync {
     private let log = Logger(subsystem: "com.mymy.macq", category: "rightclick")
+    private let renameQueue = DispatchQueue(label: "com.mymy.macq.finder.rename")
 
     override init() {
         super.init()
@@ -28,24 +29,31 @@ final class FinderRightClick: FIFinderSync {
     }
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
+        // 仅响应文件/文件夹右键及目录空白处右键，排除侧栏与工具栏
+        guard menuKind == .contextualMenuForItems || menuKind == .contextualMenuForContainer else {
+            return nil
+        }
+
         let config = RightClickSharedConfig.load()
         let (selected, targeted) = currentTargets()
+        let isContainerMenu = menuKind == .contextualMenuForContainer
+        let items = config.visibleItems(isContainerMenu: isContainerMenu)
         log.info("""
             菜单请求 种类=\(menuKind.rawValue, privacy: .public) \
             选中=\(selected.count, privacy: .public) 目录=\(targeted?.path ?? "无", privacy: .public) \
-            已启用=\(config.enabled, privacy: .public) 项=\(config.visibleItems.count, privacy: .public)
+            已启用=\(config.enabled, privacy: .public) 项=\(items.count, privacy: .public)
             """)
 
-        guard !config.visibleItems.isEmpty else {
+        guard !items.isEmpty else {
             log.info("无可见菜单项（已启用=\(config.enabled, privacy: .public) MacQ在运行=\(HostApp.isRunning, privacy: .public)）")
             return nil
         }
-        // 侧栏项不是文件，没有路径也没有终端可进
-        guard menuKind != .contextualMenuForSidebar else { return nil }
+        // 虚拟目录等无有效目标时不出菜单，避免点击后报错
+        guard !selected.isEmpty || targeted != nil else { return nil }
 
         let menu = NSMenu(title: "")
-        for item in config.visibleItems(isContainerMenu: menuKind == .contextualMenuForContainer) {
-            let menuItem = NSMenuItem(title: item.title, action: Self.action(for: item), keyEquivalent: "")
+        for item in items {
+            let menuItem = NSMenuItem(title: config.title(for: item), action: Self.action(for: item), keyEquivalent: "")
             menuItem.target = self
             menu.addItem(menuItem)
         }
@@ -79,10 +87,11 @@ final class FinderRightClick: FIFinderSync {
             log.error("进入终端：推导不出文件夹 选中=\(selected.count, privacy: .public)")
             return
         }
+        let config = RightClickSharedConfig.load()
         // 沙箱里 stat 可能被拒，这里把判断依据打出来，出问题能直接定位
         let raw = selected.first?.path ?? targeted?.path ?? "无"
         // 扩展自己不能把文件夹交给终端（沙箱拒绝，实测），转交主程序执行
-        let sent = AppURL.send(.openTerminal(folder: folder))
+        let sent = AppURL.send(.openTerminal(folder: folder), token: config.urlToken)
         log.info("进入终端 原始=\(raw, privacy: .public) hasDirectoryPath=\((selected.first ?? targeted)?.hasDirectoryPath.description ?? "无", privacy: .public) 判定目录=\(folder.path, privacy: .public) 已转交主程序=\(sent, privacy: .public)")
     }
 
@@ -94,9 +103,9 @@ final class FinderRightClick: FIFinderSync {
             log.error("新建文件：推导不出文件夹 选中=\(selected.count, privacy: .public)")
             return
         }
-        // 先试着自己建：FinderSync 对监听目录有写权限（App Store 的 New File Menu 类应用即此原理）。
-        // 基础名从共享配置读——主程序把当前界面语言的本地化名写在里面。
-        let baseName = RightClickSharedConfig.load().newFileBaseName ?? "未命名"
+        // 先试着自己建：若目录允许写入则直接完成；沙箱拒写时转交主程序
+        let config = RightClickSharedConfig.load()
+        let baseName = config.newFileBaseName ?? "未命名"
         if let created = RightClickPaths.createNewFile(in: folder, baseName: baseName) {
             log.info("新建文件 成功=\(created.path, privacy: .public)")
             selectForRename(created)
@@ -108,20 +117,23 @@ final class FinderRightClick: FIFinderSync {
             NSSound.beep()  // 不能静默失败——用户点了菜单却什么都没发生
             return
         }
-        let sent = AppURL.send(.newFile(folder: folder))
+        let sent = AppURL.send(.newFile(folder: folder), token: config.urlToken)
         log.notice("新建文件 扩展写入被拒，已转交主程序=\(sent, privacy: .public) 目录=\(folder.path, privacy: .public)")
     }
 
-    /// 建完文件让 Finder 选中它并按回车 → 进入系统同款重命名态（见 MagicRightClickCore 的脚本）。
+    /// 建完文件在后台队列让 Finder 选中它并按回车 → 进入系统同款重命名态（不阻塞 FinderSync 主线程）。
     /// 自动化授权没给时脚本报错，静默退回「只建文件」，不打断用户。
     private func selectForRename(_ url: URL) {
-        var error: NSDictionary?
-        NSAppleScript(source: RightClickPaths.renameAppleScript(for: url.path))?
-            .executeAndReturnError(&error)
-        if let error {
-            log.notice("进入重命名失败（多半是自动化授权没给）错误=\(error.description, privacy: .public)")
-        } else {
-            log.info("已选中并进入重命名 \(url.path, privacy: .public)")
+        let scriptSource = RightClickPaths.renameAppleScript(for: url.path)
+        let log = self.log
+        renameQueue.async {
+            var error: NSDictionary?
+            NSAppleScript(source: scriptSource)?.executeAndReturnError(&error)
+            if let error {
+                log.notice("进入重命名失败（多半是自动化授权没给）错误=\(error.description, privacy: .public)")
+            } else {
+                log.info("已选中并进入重命名 \(url.path, privacy: .public)")
+            }
         }
     }
 

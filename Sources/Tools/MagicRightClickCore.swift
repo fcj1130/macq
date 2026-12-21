@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import os
 
@@ -39,16 +40,13 @@ enum RightClickItem: String, CaseIterable, Identifiable, Sendable {
 
     /// 这一项是否必须由主程序执行。
     ///
-    /// 「复制路径」在扩展里就能做完；「进入终端」必须转交主程序（沙箱不让扩展
-    /// 把文件夹交给终端，实测）。所以主程序没在运行时它不出现——否则点一下会把
-    /// 整个 MacQ 拉起来，而用户要的只是打开终端。
+    /// 「复制路径」在扩展里就能做完；「进入终端」与「新建文件」均受 FinderSync 沙箱限制
+    /// （实测扩展不能把文件夹交给终端，也写不进普通用户目录），必须转交主程序执行。
+    /// 所以主程序没在运行时这两项不出现——既避免点下去把 MacQ 整个拉起来，也避免露出必败的菜单项。
     var requiresHost: Bool {
         switch self {
         case .copyPath: return false
-        case .openTerminal: return true
-        // 扩展先试着自己建（FinderSync 对监听目录有写权限）；万一被沙箱拒绝，
-        // 动作里会在主程序已运行时转交主程序。主程序没在运行也照常显示。
-        case .newFile: return false
+        case .openTerminal, .newFile: return true
         }
     }
 }
@@ -86,11 +84,31 @@ struct RightClickSharedConfig: Codable, Equatable, Sendable {
     /// 新建文件的基础名（主程序按界面语言写入：未命名 / Untitled）。
     /// 旧配置没有这个键 → 解码为 nil → 用默认中文，行为与升级前一致。
     var newFileBaseName: String?
+    /// 菜单项本地化标题（`RightClickItem.rawValue` → 当前界面语言标题），缺省回退 `item.title`。
+    var itemTitles: [String: String]?
+    /// 本次主程序启动生成的随机校验 token，扩展通过 `macq://` 转交请求时附带，防止外部误触发。
+    var urlToken: String?
 
-    init(enabled: Bool, items: [String: Bool], newFileBaseName: String? = nil) {
+    init(
+        enabled: Bool,
+        items: [String: Bool],
+        newFileBaseName: String? = nil,
+        itemTitles: [String: String]? = nil,
+        urlToken: String? = nil
+    ) {
         self.enabled = enabled
         self.items = items
         self.newFileBaseName = newFileBaseName
+        self.itemTitles = itemTitles
+        self.urlToken = urlToken
+    }
+
+    /// 扩展侧取菜单项显示标题：优先使用主程序写入的当前界面语言标题
+    func title(for item: RightClickItem) -> String {
+        if let custom = itemTitles?[item.rawValue], !custom.isEmpty {
+            return custom
+        }
+        return item.title
     }
 
     static let fileName = "rightclick.json"
@@ -189,26 +207,62 @@ enum RightClickPaths {
     }
 
     /// 新建文件：当前目录里第一个没被占用的名字（未命名.txt → 未命名 2.txt → …）。
+    /// 按大小写不敏感判重（匹配 macOS 默认大小写不敏感 APFS），避免与仅有大小写差异的已有文件冲突。
     /// 基础名由调用方传入（主程序按当前界面语言本地化；扩展从共享配置读），
     /// 因为这个文件同时编进扩展 target，引用不了主程序的 AppLanguage。
     static func newFileName(existing: Set<String>, baseName: String = "未命名") -> String {
+        let lowerExisting = Set(existing.map { $0.lowercased() })
         let first = "\(baseName).txt"
-        if !existing.contains(first) { return first }
+        if !lowerExisting.contains(first.lowercased()) { return first }
         var n = 2
-        while existing.contains("\(baseName) \(n).txt") { n += 1 }
+        while lowerExisting.contains("\(baseName) \(n).txt".lowercased()) { n += 1 }
         return "\(baseName) \(n).txt"
+    }
+
+    /// 把任意路径安全编码成 AppleScript 字符串表达式（处理 `\`、`"` 以及 `\r`/`\n` 控制符，防止脚本报错或注入）。
+    private static func appleScriptPathExpression(for path: String) -> String {
+        let escapeSegment: (String) -> String = { segment in
+            segment
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+        }
+        guard path.contains("\n") || path.contains("\r") else {
+            return "\"\(escapeSegment(path))\""
+        }
+        var parts: [String] = []
+        var buffer = ""
+        for scalar in path.unicodeScalars {
+            switch scalar {
+            case "\r":
+                if !buffer.isEmpty {
+                    parts.append("\"\(escapeSegment(buffer))\"")
+                    buffer = ""
+                }
+                parts.append("return")
+            case "\n":
+                if !buffer.isEmpty {
+                    parts.append("\"\(escapeSegment(buffer))\"")
+                    buffer = ""
+                }
+                parts.append("linefeed")
+            default:
+                buffer.unicodeScalars.append(scalar)
+            }
+        }
+        if !buffer.isEmpty {
+            parts.append("\"\(escapeSegment(buffer))\"")
+        }
+        return "(" + parts.joined(separator: " & ") + ")"
     }
 
     /// 生成「选中文件并按回车进入重命名」的 AppleScript（纯逻辑，可测转义）。
     /// key code 36 = Return；发给 Finder 进程而不是 frontmost，避免竞态。
     static func renameAppleScript(for path: String) -> String {
-        let escaped = path
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+        let pathExpr = appleScriptPathExpression(for: path)
         return """
         tell application "Finder"
             activate
-            reveal (POSIX file "\(escaped)" as alias)
+            reveal (POSIX file \(pathExpr) as alias)
         end tell
         delay 0.35
         tell application "System Events"
@@ -217,12 +271,27 @@ enum RightClickPaths {
         """
     }
 
-    /// 在 folder 里建一个空文件；返回建出来的 URL（失败返回 nil，沙箱被拒就是这个）
+    /// 在 folder 里原子建一个空文件；返回建出来的 URL（失败返回 nil，沙箱被拒就是这个）。
+    ///
+    /// 使用 `O_CREAT | O_EXCL` 原子创建而非 `FileManager.createFile`（后者带 `O_TRUNC` 会直接清空已有文件）：
+    /// 即使存在并发连点、大小写不敏感 APFS 碰撞、Unicode NFC/NFD 差异或列目录受限，也绝不覆写已有文件。
     static func createNewFile(in folder: URL, baseName: String = "未命名") -> URL? {
-        let names = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
-        let url = folder.appending(path: newFileName(existing: names, baseName: baseName))
-        let ok = FileManager.default.createFile(atPath: url.path, contents: Data())
-        return ok ? url : nil
+        var existing = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+        for _ in 0..<1000 {
+            let candidate = newFileName(existing: existing, baseName: baseName)
+            let url = folder.appending(path: candidate)
+            let fd = Darwin.open(url.path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+            if fd >= 0 {
+                Darwin.close(fd)
+                return url
+            }
+            if errno == EEXIST {
+                existing.insert(candidate)
+                continue
+            }
+            return nil
+        }
+        return nil
     }
 
     /// 目录判定：先用 URL 自带的类型信息，再退回文件系统
@@ -253,6 +322,7 @@ enum TerminalApp {
     static let known: [(id: String, name: String)] = [
         (systemBundleID, "终端"),
         ("com.googlecode.iterm2", "iTerm2"),
+        ("com.mitchellh.ghostty", "Ghostty"),
         ("dev.warp.Warp-Stable", "Warp"),
         ("net.kovidgoyal.kitty", "kitty"),
         ("org.alacritty", "Alacritty"),
@@ -304,26 +374,35 @@ enum AppURL {
         case newFile(folder: URL)
     }
 
-    static func url(for request: Request) -> URL? {
+    static func url(for request: Request, token: String? = nil) -> URL? {
         var components = URLComponents()
         components.scheme = scheme
+        var queryItems: [URLQueryItem]
         switch request {
         case .openTerminal(let folder):
             components.host = "terminal"
-            components.queryItems = [URLQueryItem(name: "path", value: folder.path)]
+            queryItems = [URLQueryItem(name: "path", value: folder.path)]
         case .newFile(let folder):
             components.host = "newfile"
-            components.queryItems = [URLQueryItem(name: "path", value: folder.path)]
+            queryItems = [URLQueryItem(name: "path", value: folder.path)]
         }
+        if let token, !token.isEmpty {
+            queryItems.append(URLQueryItem(name: "token", value: token))
+        }
+        components.queryItems = queryItems
         return components.url
     }
 
-    static func request(from url: URL) -> Request? {
+    static func request(from url: URL, expectedToken: String? = nil) -> Request? {
         guard url.scheme == scheme,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let path = components.queryItems?.first(where: { $0.name == "path" })?.value,
               !path.isEmpty
         else { return nil }
+        if let expectedToken, !expectedToken.isEmpty {
+            let receivedToken = components.queryItems?.first(where: { $0.name == "token" })?.value
+            guard receivedToken == expectedToken else { return nil }
+        }
         switch components.host {
         case "terminal": return .openTerminal(folder: URL(fileURLWithPath: path))
         case "newfile": return .newFile(folder: URL(fileURLWithPath: path))
@@ -336,8 +415,8 @@ enum AppURL {
     /// `activates = false` 是关键：默认会让系统激活 MacQ，把主窗口顶到最前
     /// （实测窗口顺序从 Finder→MacQ 变成 MacQ→Finder，每次右键都闪一下窗口）。
     @discardableResult
-    static func send(_ request: Request) -> Bool {
-        guard let url = url(for: request) else { return false }
+    static func send(_ request: Request, token: String? = nil) -> Bool {
+        guard let url = url(for: request, token: token) else { return false }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         NSWorkspace.shared.open(url, configuration: configuration) { _, error in

@@ -60,6 +60,7 @@ func runProbe() {
     }
 
     print("\n── 开关决定扩展画什么菜单 ──")
+    HostApp.runningOverride = true
     let bothOn = RightClickSharedConfig(
         enabled: true,
         items: [RightClickItem.copyPath.rawValue: true, RightClickItem.openTerminal.rawValue: true, RightClickItem.newFile.rawValue: true]
@@ -69,18 +70,22 @@ func runProbe() {
     onlyCopy.items[RightClickItem.openTerminal.rawValue] = false
     onlyCopy.items[RightClickItem.newFile.rawValue] = false
     expect(onlyCopy.visibleItems == [.copyPath], "只开复制路径 → 只出现复制路径")
+    var onlyNewFile = bothOn
+    onlyNewFile.items[RightClickItem.copyPath.rawValue] = false
+    onlyNewFile.items[RightClickItem.openTerminal.rawValue] = false
+    expect(onlyNewFile.visibleItems(isContainerMenu: true) == [.newFile], "只开新建文件 + 空白处菜单 → 出现新建文件")
+    expect(onlyNewFile.visibleItems(isContainerMenu: false).isEmpty, "只开新建文件 + 文件右键菜单 → 为空（不返回空菜单）")
     var off = bothOn
     off.enabled = false
     expect(off.visibleItems.isEmpty, "总开关关闭 → 即使单项开着也不出现")
     expect(RightClickSharedConfig.disabled.visibleItems.isEmpty, "读不到配置时的默认值：什么都不显示")
 
-    print("\n── 主程序没运行时不给「进入终端」 ──")
+    print("\n── 主程序没运行时不给「进入终端」与「新建文件」 ──")
     HostApp.runningOverride = false
-    expect(bothOn.visibleItems == [.copyPath, .newFile], "MacQ 未运行 → 「进入终端」不出现，「复制路径」「新建文件」照旧（扩展内就能完成）")
-    var onlyTerminal = bothOn
-    onlyTerminal.items[RightClickItem.copyPath.rawValue] = false
-    onlyTerminal.items[RightClickItem.newFile.rawValue] = false
-    expect(onlyTerminal.visibleItems.isEmpty, "MacQ 未运行且只开了「进入终端」→ 菜单整体为空，不留空条目")
+    expect(bothOn.visibleItems == [.copyPath], "MacQ 未运行 → 仅显示「复制路径」，隐藏依赖主程序的「进入终端」「新建文件」")
+    var onlyHostItems = bothOn
+    onlyHostItems.items[RightClickItem.copyPath.rawValue] = false
+    expect(onlyHostItems.visibleItems.isEmpty, "MacQ 未运行且只开了依赖主程序的项 → 菜单整体为空，不留空条目")
     HostApp.runningOverride = true
     expect(bothOn.visibleItems == [.copyPath, .openTerminal, .newFile], "MacQ 运行中 → 三项都出现")
     HostApp.runningOverride = nil
@@ -106,11 +111,15 @@ func runProbe() {
     } else {
         expect(false, "生成 URL 失败")
     }
-    let weird = URL(fileURLWithPath: "/tmp/macq-rightclick-probe/带 空格 中文")
-    if let url = AppURL.url(for: .openTerminal(folder: weird)) {
-        expect(AppURL.request(from: url) == .openTerminal(folder: weird), "中文 + 空格路径往返一致")
+    let weird = URL(fileURLWithPath: "/tmp/macq-rightclick-probe/带 空格 中文 #1 & C++ 100%")
+    if let url = AppURL.url(for: .openTerminal(folder: weird), token: "tok-123") {
+        expect(AppURL.request(from: url, expectedToken: "tok-123") == .openTerminal(folder: weird), "中文 + 特殊字符路径 + token 往返一致")
+        expect(AppURL.request(from: url, expectedToken: "wrong-token") == nil, "错误 token → 拒绝")
     } else {
-        expect(false, "中文路径生成 URL 失败")
+        expect(false, "中文与特殊字符路径生成 URL 失败")
+    }
+    if let noTokenURL = AppURL.url(for: .newFile(folder: routed)) {
+        expect(AppURL.request(from: noTokenURL, expectedToken: "tok-123") == nil, "缺失 token → 拒绝")
     }
     expect(AppURL.request(from: URL(string: "macq://unknown?path=/tmp")!) == nil, "未知 action → 不认")
     expect(AppURL.request(from: URL(string: "https://example.com/?path=/tmp")!) == nil, "别的 scheme → 不认")
@@ -165,7 +174,9 @@ func runProbe() {
     try? FileManager.default.removeItem(at: tempURL)
     expect(bothOn.write(to: tempURL) == tempURL, "写到指定位置成功")
     expect(RightClickSharedConfig.read(from: tempURL) == bothOn, "读回来与写入完全一致（字段不丢）")
+    HostApp.runningOverride = true
     expect(RightClickSharedConfig.read(from: tempURL)?.visibleItems == [.copyPath, .openTerminal, .newFile], "读回来的配置能算出菜单项")
+    HostApp.runningOverride = nil
     expect(RightClickSharedConfig.read(from: URL(fileURLWithPath: "/nonexistent/none.json")) == nil, "文件不存在 → nil（不崩）")
     let garbage = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "macq-rightclick-garbage.json")
     try? Data("这不是 json".utf8).write(to: garbage)
@@ -180,9 +191,13 @@ func runProbe() {
     tool.copyPath = true
     tool.openTerminal = false
     if let written = RightClickSharedConfig.read(from: realConfigURL) {
+        HostApp.runningOverride = true
         // tool.newFile 默认开；这里保持默认值，断言里预期它出现
         expect(written.enabled, "总开关开 → 配置文件 enabled=true")
         expect(written.visibleItems == [.copyPath, .newFile], "扩展显示「复制路径」+「新建文件」（进入终端关着）")
+        expect(written.urlToken == tool.urlToken && !(written.urlToken ?? "").isEmpty, "配置文件写入本次启动的 urlToken")
+        expect(written.itemTitles?.count == RightClickItem.allCases.count, "配置文件写入全部菜单项本地化标题")
+        HostApp.runningOverride = nil
     } else {
         expect(false, "配置文件没写出来", realConfigURL.path)
     }
@@ -225,6 +240,9 @@ func runProbe() {
     let status = MagicRightClick.queryExtensionStatus(appexPath: appex)
     print("  pluginkit 状态 = \(status.title)")
     expect(status == .enabled, "扩展已注册且已启用（实际：\(status.title)）")
+    expect(MagicRightClick.parsePluginkitStatus("") == .notRegistered, "pluginkit 空输出 → 未注册")
+    expect(MagicRightClick.parsePluginkitStatus("-    \(RightClickSharedConfig.extensionBundleID)(0.3.0)\n+    \(RightClickSharedConfig.extensionBundleID)(0.3.0)\n (2 plug-ins)") == .enabled, "pluginkit 多行含 + → 已启用")
+    expect(MagicRightClick.parsePluginkitStatus("-    \(RightClickSharedConfig.extensionBundleID)(0.3.0)\n (1 plug-in)") == .disabled, "pluginkit 仅 - 行 → 已注册未启用")
     let registration = shell("/usr/bin/pluginkit", ["-m", "-v", "-p", "com.apple.FinderSync", "-i", RightClickSharedConfig.extensionBundleID])
     // 系统里可能同时存在多份副本（build/ 与 Xcode 的 DerivedData），访达用哪份取决于最后启动的是哪个 app。
     // 这里只断言「注册的是 MacQ 的扩展、且这份副本真的在磁盘上」，具体是哪一份打出来供排查。
@@ -299,6 +317,7 @@ func runProbe() {
     expect(RightClickPaths.newFileName(existing: ["未命名.txt", "未命名 2.txt", "未命名 3.txt"]) == "未命名 4.txt", "连号后取下一个")
     expect(RightClickPaths.newFileName(existing: [], baseName: "Untitled") == "Untitled.txt", "英文名首个是 Untitled.txt")
     expect(RightClickPaths.newFileName(existing: ["Untitled.txt"], baseName: "Untitled") == "Untitled 2.txt", "英文名重名连号")
+    expect(RightClickPaths.newFileName(existing: ["untitled.txt"], baseName: "Untitled") == "Untitled 2.txt", "大小写不敏感判重：untitled.txt 与 Untitled.txt 冲突跳到 2")
     expect(RightClickPaths.newFileName(existing: ["未命名.txt"], baseName: "Untitled") == "Untitled.txt", "中英基础名互不干扰")
 
     let urlRT = AppURL.url(for: .newFile(folder: URL(fileURLWithPath: "/tmp/新建 目录")))
@@ -313,8 +332,12 @@ func runProbe() {
     expect(nf2?.lastPathComponent == "未命名 2.txt", "真实建文件：第二个自动加序号")
     let nfDirEn = root.appending(path: "nfen")
     try? FileManager.default.createDirectory(at: nfDirEn, withIntermediateDirectories: true)
+    // 预置小写文件并写入内容，验证建 Untitled.txt 时绝不清空原文件
+    let existingLower = nfDirEn.appending(path: "untitled.txt")
+    try? Data("important".utf8).write(to: existingLower)
     let nfEn = RightClickPaths.createNewFile(in: nfDirEn, baseName: "Untitled")
-    expect(nfEn?.lastPathComponent == "Untitled.txt", "真实建文件：英文基础名生效")
+    expect(nfEn?.lastPathComponent == "Untitled 2.txt", "真实建文件：已有 untitled.txt 时自动跳过建 Untitled 2.txt")
+    expect((try? String(contentsOf: existingLower, encoding: .utf8)) == "important", "真实建文件：已有 untitled.txt 原内容完好无损")
     expect(FileManager.default.fileExists(atPath: nf2!.path), "文件真的落盘了")
 
     let plainScript = RightClickPaths.renameAppleScript(for: "/tmp/新建 目录/未命名.txt")
@@ -322,13 +345,21 @@ func runProbe() {
     expect(plainScript.contains("key code 36"), "重命名脚本：回车键码 36")
     let tricky = RightClickPaths.renameAppleScript(for: "/tmp/a\"b\\c.txt")
     expect(tricky.contains(#"POSIX file "/tmp/a\"b\\c.txt" as alias"#), "重命名脚本：路径里的引号和反斜杠被转义")
+    let newlineScript = RightClickPaths.renameAppleScript(for: "/tmp/a\nb\rc.txt")
+    expect(newlineScript.contains(#"POSIX file ("/tmp/a" & linefeed & "b" & return & "c.txt") as alias"#), "重命名脚本：路径里的换行和回车被安全拼接")
 
     var withBase = allOn
     withBase.newFileBaseName = "Untitled"
+    withBase.itemTitles = [RightClickItem.copyPath.rawValue: "Copy Path"]
+    withBase.urlToken = "abc-token"
     let json = withBase.write(to: root.appending(path: "rc.json"))
     expect(json != nil, "含 newFile 的配置能写盘")
-    expect(RightClickSharedConfig.read(from: json!)?.isOn(.newFile) == true, "读回来的配置里 newFile 为开")
-    expect(RightClickSharedConfig.read(from: json!)?.newFileBaseName == "Untitled", "读回来的基础名不丢")
+    let reloaded = RightClickSharedConfig.read(from: json!)
+    expect(reloaded?.isOn(.newFile) == true, "读回来的配置里 newFile 为开")
+    expect(reloaded?.newFileBaseName == "Untitled", "读回来的基础名不丢")
+    expect(reloaded?.title(for: .copyPath) == "Copy Path", "读回来的本地化菜单标题生效")
+    expect(reloaded?.title(for: .openTerminal) == "进入终端", "未提供标题的项安全回退默认标题")
+    expect(reloaded?.urlToken == "abc-token", "读回来的 urlToken 不丢")
 
     try? FileManager.default.removeItem(at: root)
     restoreRealConfig()

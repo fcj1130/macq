@@ -34,18 +34,30 @@ final class MagicRightClick: ToggleableTool {
         var isUsable: Bool { self == .enabled }
     }
 
-    var enabled: Bool { didSet { persist() } }
+    var enabled: Bool {
+        didSet {
+            persist()
+            if enabled, !oldValue {
+                registerExtension()
+            }
+        }
+    }
     var copyPath: Bool { didSet { persist() } }
     var openTerminal: Bool { didSet { persist() } }
     var newFile: Bool { didSet { persist() } }
     var terminalBundleID: String { didSet { persist() } }
 
+    /// 本次启动生成的随机 token，写入共享配置供扩展发 `macq://` 请求时附带校验
+    let urlToken = UUID().uuidString
+
     private(set) var installedTerminals: [TerminalApp.Installed] = []
     private(set) var extensionStatus: ExtensionStatus = .unknown("尚未检测")
     private(set) var syncedPaths: [String] = []
+    private(set) var isBusy = false
 
     private let settings: ToolSettings
     private let logger = Logger(subsystem: "com.mymy.macq", category: "rightclick")
+    private var refreshTask: Task<Void, Never>?
 
     init() {
         let settings = ToolSettings(tool: "magicRightClick")
@@ -57,7 +69,7 @@ final class MagicRightClick: ToggleableTool {
         self.settings = settings
         installedTerminals = TerminalApp.installed()
         sync()
-        logger.notice("启动 已启用=\(self.enabled, privacy: .public) 复制路径=\(self.copyPath, privacy: .public) 进入终端=\(self.openTerminal, privacy: .public) 终端=\(self.terminalBundleID, privacy: .public)")
+        logger.notice("启动 已启用=\(self.enabled, privacy: .public) 复制路径=\(self.copyPath, privacy: .public) 进入终端=\(self.openTerminal, privacy: .public) 新建文件=\(self.newFile, privacy: .public) 终端=\(self.terminalBundleID, privacy: .public)")
 
         // 重新编译后系统会丢掉扩展的启用状态：用户实测「重启 MacQ 后右键菜单不出现，进去点一次
         // 『注册并启用』才出现」。实测 `pluginkit -m` 此时仍显示 `+`（已启用），所以这个标志不可信；
@@ -66,7 +78,7 @@ final class MagicRightClick: ToggleableTool {
         // 注：右键菜单本身只能真机验收——合成鼠标右键不会触发访达的菜单（实测弹不出任何菜单）。
         if enabled {
             logger.notice("启动时自动重新登记扩展")
-            Task { self.registerExtension() }
+            registerExtension()
         }
     }
 
@@ -76,16 +88,24 @@ final class MagicRightClick: ToggleableTool {
     var terminalOptions: [TerminalApp.Installed] {
         var options = installedTerminals
         if !options.contains(where: { $0.id == terminalBundleID }) {
-            options.append(TerminalApp.Installed(id: terminalBundleID, name: "\(terminalBundleID)（已卸载）", url: nil))
+            let label = String(format: AppLanguage.localized("%@（已卸载）"), terminalBundleID)
+            options.append(TerminalApp.Installed(id: terminalBundleID, name: label, url: nil))
         }
         return options
     }
 
     /// 设置页底部那行体检结果
     var diagnostic: String {
-        let items = RightClickItem.allCases.filter(isOn).map(\.title)
-        let terminal = installedTerminals.first { $0.id == terminalBundleID }?.name ?? "终端（回退）"
-        return "菜单项：\(items.isEmpty ? "无" : items.joined(separator: " / ")) · 终端：\(terminal) · 配置已写入 \(syncedPaths.count) 处"
+        let items = RightClickItem.allCases.filter(isOn).map { AppLanguage.localized($0.title) }
+        let itemsText = items.isEmpty ? AppLanguage.localized("无") : items.joined(separator: " / ")
+        let terminal = installedTerminals.first { $0.id == terminalBundleID }.map { AppLanguage.localized($0.name) }
+            ?? AppLanguage.localized("终端（回退）")
+        return String(
+            format: AppLanguage.localized("菜单项：%@ · 终端：%@ · 配置已写入 %d 处"),
+            itemsText,
+            terminal,
+            syncedPaths.count
+        )
     }
 
     private func isOn(_ item: RightClickItem) -> Bool {
@@ -98,24 +118,54 @@ final class MagicRightClick: ToggleableTool {
 
     // MARK: - 操作
 
-    /// 重新探测终端列表与扩展状态
+    /// 重新探测终端列表与扩展状态（`pluginkit` 在后台执行，避免阻塞主线程）
     func refresh() {
         installedTerminals = TerminalApp.installed()
-        extensionStatus = Self.queryExtensionStatus()
-        logger.notice("扩展状态=\(self.extensionStatus.title, privacy: .public) 路径=\(Self.bundledExtension?.path ?? "无", privacy: .public)")
+        guard let appex = Self.bundledExtension, FileManager.default.fileExists(atPath: appex.path) else {
+            extensionStatus = .notEmbedded
+            logger.notice("扩展状态=\(self.extensionStatus.title, privacy: .public) 路径=无")
+            return
+        }
+        guard !isBusy else { return }
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            let status = await Task.detached(priority: .userInitiated) {
+                Self.queryExtensionStatus(appexPath: appex)
+            }.value
+            guard let self, !Task.isCancelled, !self.isBusy else { return }
+            self.extensionStatus = status
+            self.logger.notice("扩展状态=\(status.title, privacy: .public) 路径=\(appex.path, privacy: .public)")
+        }
     }
 
-    /// 把扩展注册进系统并启用（等价于 `pluginkit -a` + `pluginkit -e use`）
+    /// 把扩展注册进系统并启用（等价于 `pluginkit -a` + `pluginkit -e use`，后台执行防卡顿）
     func registerExtension() {
         guard let appex = Self.bundledExtension, FileManager.default.fileExists(atPath: appex.path) else {
             extensionStatus = .notEmbedded
             logger.error("注册失败：构建产物里没有 \(RightClickSharedConfig.extensionName, privacy: .public)")
             return
         }
-        _ = runPluginkit(["-a", appex.path])
-        _ = runPluginkit(["-e", "use", "-i", RightClickSharedConfig.extensionBundleID])
-        logger.notice("已注册并启用扩展 \(appex.path, privacy: .public)")
-        refresh()
+        guard !isBusy else { return }
+        refreshTask?.cancel()
+        refreshTask = nil
+        isBusy = true
+        installedTerminals = TerminalApp.installed()
+        Task { [weak self] in
+            let (addStatus, useStatus, status) = await Task.detached(priority: .userInitiated) {
+                let add = runPluginkit(["-a", appex.path])
+                let use = runPluginkit(["-e", "use", "-i", RightClickSharedConfig.extensionBundleID])
+                let queried = Self.queryExtensionStatus(appexPath: appex)
+                return (add?.status ?? -1, use?.status ?? -1, queried)
+            }.value
+            guard let self else { return }
+            self.isBusy = false
+            self.extensionStatus = status
+            if addStatus == 0 && useStatus == 0 {
+                self.logger.notice("已注册并启用扩展 \(appex.path, privacy: .public) 状态=\(status.title, privacy: .public)")
+            } else {
+                self.logger.error("注册扩展命令返回异常 add=\(addStatus, privacy: .public) use=\(useStatus, privacy: .public) 状态=\(status.title, privacy: .public)")
+            }
+        }
     }
 
     func openExtensionSettings() {
@@ -123,8 +173,13 @@ final class MagicRightClick: ToggleableTool {
         NSWorkspace.shared.open(url)
     }
 
-    /// 把当前开关同步给 Finder 扩展
-    func sync() {
+    /// 把当前开关、本地化标题与本次启动 token 同步给 Finder 扩展
+    func sync(languageRaw: String? = nil) {
+        let itemTitles = Dictionary(
+            uniqueKeysWithValues: RightClickItem.allCases.map {
+                ($0.rawValue, AppLanguage.localized($0.title, languageRaw: languageRaw))
+            }
+        )
         let config = RightClickSharedConfig(
             enabled: enabled,
             items: [
@@ -132,7 +187,9 @@ final class MagicRightClick: ToggleableTool {
                 RightClickItem.openTerminal.rawValue: openTerminal,
                 RightClickItem.newFile.rawValue: newFile,
             ],
-            newFileBaseName: AppLanguage.localized("未命名")
+            newFileBaseName: AppLanguage.localized("未命名", languageRaw: languageRaw),
+            itemTitles: itemTitles,
+            urlToken: urlToken
         )
         syncedPaths = config.write().map { [$0.path] } ?? []
         logger.notice("同步配置 已启用=\(config.enabled, privacy: .public) 写到=\(self.syncedPaths.joined(separator: " | "), privacy: .public)")
@@ -150,33 +207,42 @@ final class MagicRightClick: ToggleableTool {
     // MARK: - Finder 扩展
 
     /// 构建产物里的扩展（MacQ.app/Contents/PlugIns/…appex）
-    static var bundledExtension: URL? {
+    nonisolated static var bundledExtension: URL? {
         Bundle.main.builtInPlugInsURL?.appending(path: RightClickSharedConfig.extensionName)
     }
 
-    /// 查 `pluginkit`：输出行首 `+` 表示已启用，`-` 表示已注册但关闭。
+    /// 按行解析 `pluginkit -m` 输出（多份副本或多行汇总时只要存在已启用的 `+` 行即视为已启用）
+    nonisolated static func parsePluginkitStatus(_ output: String) -> ExtensionStatus {
+        let lines = output
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.contains(RightClickSharedConfig.extensionBundleID) }
+        if lines.isEmpty { return .notRegistered }
+        return lines.contains(where: { $0.hasPrefix("+") }) ? .enabled : .disabled
+    }
+
+    /// 查 `pluginkit`：输出行首 `+` 表示已启用，`-` 或空格表示已注册但关闭。
     /// `appexPath` 仅用于探针（`Bundle.main` 在探针进程里不是 app 包）。
-    static func queryExtensionStatus(appexPath: URL? = nil) -> ExtensionStatus {
+    nonisolated static func queryExtensionStatus(appexPath: URL? = nil) -> ExtensionStatus {
         guard let appex = appexPath ?? bundledExtension,
               FileManager.default.fileExists(atPath: appex.path)
         else { return .notEmbedded }
-        guard let output = runPluginkit(["-m", "-p", "com.apple.FinderSync", "-i", RightClickSharedConfig.extensionBundleID])
+        guard let result = runPluginkit(["-m", "-p", "com.apple.FinderSync", "-i", RightClickSharedConfig.extensionBundleID]),
+              result.status == 0
         else { return .unknown("无法查询扩展状态") }
-        let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty { return .notRegistered }
-        return text.hasPrefix("+") ? .enabled : .disabled
+        return parsePluginkitStatus(result.output)
     }
 }
 
-/// 跑 `pluginkit`（短命令、同步）：只读取状态或注册扩展，失败返回 nil
+/// 跑 `pluginkit`（短命令）：只在后台或探针中同步调用，失败返回 nil
 @discardableResult
-private func runPluginkit(_ arguments: [String]) -> String? {
+private func runPluginkit(_ arguments: [String]) -> (status: Int32, output: String)? {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
     process.arguments = arguments
     let output = Pipe()
     process.standardOutput = output
-    process.standardError = Pipe()
+    process.standardError = FileHandle.nullDevice
     do {
         try process.run()
     } catch {
@@ -184,5 +250,5 @@ private func runPluginkit(_ arguments: [String]) -> String? {
     }
     let data = output.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
-    return String(decoding: data, as: UTF8.self)
+    return (process.terminationStatus, String(decoding: data, as: UTF8.self))
 }

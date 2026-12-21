@@ -53,10 +53,12 @@ struct MagicRightClickView: View {
             } header: {
                 Text(tr("进入终端"))
             } footer: {
-                Text(tr("只列出这台机器上装了的终端；选中项被卸载后会自动回退到「终端」。"))
-                Text(tr("访达扩展受沙箱限制、不能自己启动终端，菜单项会把请求交给 MacQ 执行；所以「进入终端」需要 MacQ 在运行，没运行时这一项不显示。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(tr("只列出这台机器上装了的终端；选中项被卸载后会自动回退到「终端」。"))
+                    Text(tr("访达扩展受沙箱限制，「进入终端」与「新建文件」需转交 MacQ 执行，MacQ 未运行时这两项不显示。"))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             Section {
@@ -66,7 +68,9 @@ struct MagicRightClickView: View {
                 }
                 HStack {
                     Button(tr("注册并启用")) { tool.registerExtension() }
+                        .disabled(tool.isBusy)
                     Button(tr("重新检测")) { tool.refresh() }
+                        .disabled(tool.isBusy)
                     Button(tr("系统设置")) { tool.openExtensionSettings() }
                 }
                 .controlSize(.small)

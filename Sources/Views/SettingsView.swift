@@ -26,6 +26,9 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.radioGroup)
+                .onChange(of: languageRaw) { _, newValue in
+                    MagicRightClick.shared.sync(languageRaw: newValue)
+                }
             }
             Section(AppLanguage.localized("外观", languageRaw: languageRaw)) {
                 Picker(AppLanguage.localized("主题", languageRaw: languageRaw), selection: $themeRaw) {
