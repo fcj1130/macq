@@ -10,6 +10,8 @@ struct AutoTypeTarget {
     var windowTitle: String
     var browserURL: URL?
     var pid: pid_t
+    /// 唤起前的焦点窗口（AXUIElement），收起浮层后用来把 Key Window 精确推回原窗口
+    var focusedWindow: AXUIElement? = nil
 }
 
 /// 读取前台 app 的上下文。
@@ -42,27 +44,98 @@ enum AutoTypeTargetReader {
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         // 最前台是我们自己：说明浮层还没收起，别把自己当目标
         guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+        let pid = app.processIdentifier
         let bundleID = app.bundleIdentifier
+        let axWindow = focusedWindow(of: pid)
         return AutoTypeTarget(
             appName: app.localizedName ?? "",
             bundleID: bundleID,
-            windowTitle: windowTitle(of: app.processIdentifier),
+            windowTitle: axWindow.map(windowTitle(of:)) ?? "",
             browserURL: bundleID.flatMap(browserURL(bundleID:)),
-            pid: app.processIdentifier
+            pid: pid,
+            focusedWindow: axWindow
         )
+    }
+
+    /// 焦点窗口的 AX 句柄（AX 未授权时返回 nil）
+    static func focusedWindow(of pid: pid_t) -> AXUIElement? {
+        guard SystemPermissions.trusted else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success,
+              let window else { return nil }
+        return (window as! AXUIElement)
+    }
+
+    private static func mainWindow(of pid: pid_t) -> AXUIElement? {
+        guard SystemPermissions.trusted else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &window) == .success,
+              let window else { return nil }
+        return (window as! AXUIElement)
     }
 
     /// 焦点窗口的标题（AX 未授权时返回空串，后续只靠 URL / 标签匹配）
     static func windowTitle(of pid: pid_t) -> String {
-        guard SystemPermissions.trusted else { return "" }
-        let app = AXUIElementCreateApplication(pid)
-        var window: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success,
-              let window else { return "" }
+        guard let window = focusedWindow(of: pid) else { return "" }
+        return windowTitle(of: window)
+    }
+
+    private static func windowTitle(of window: AXUIElement) -> String {
         var title: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &title) == .success,
+        guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success,
               let text = title as? String else { return "" }
         return text
+    }
+
+    /// 系统当前真正持有键盘焦点的应用 PID（通过系统级 AX 查询）。
+    /// 当 `.nonactivatingPanel` 抢走 Key Window 时，`frontmostApplication` 仍指向原 app，
+    /// 但这里能看出来键盘焦点还留在浮层所属进程上。
+    static func focusedApplicationPID() -> pid_t? {
+        guard SystemPermissions.trusted else { return nil }
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedApp: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &focusedApp) == .success,
+              let focusedApp else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(focusedApp as! AXUIElement, &pid) == .success, pid > 0 else { return nil }
+        return pid
+    }
+
+    /// 判定目标窗口是否已经真正拿回焦点：
+    /// 前台进程必须是 targetPID；若系统级 AX 聚焦进程可读，也必须回到 targetPID（绝不能仍停在 ownPID）。
+    static func isFocusRestored(targetPID: pid_t,
+                                frontmostPID: pid_t?,
+                                axFocusedPID: pid_t?,
+                                ownPID: pid_t) -> Bool {
+        guard frontmostPID == targetPID else { return false }
+        if let axFocusedPID {
+            guard axFocusedPID != ownPID, axFocusedPID == targetPID else { return false }
+        }
+        return true
+    }
+
+    /// 显式把激活权与 Key Window 交还给目标 app 及其原窗口。
+    /// 只调无参 `app.activate()` 在 macOS 14+ 协作式激活及 `.accessory` 模式下经常无法把 Key Window 推回原窗口。
+    static func restoreFocus(to target: AutoTypeTarget) {
+        guard let app = NSRunningApplication(processIdentifier: target.pid) else { return }
+        if #available(macOS 14.0, *) {
+            if NSApp.isActive {
+                NSApp.yieldActivation(to: app)
+            }
+            app.activate()
+        } else {
+            app.activate(options: .activateIgnoringOtherApps)
+        }
+
+        guard SystemPermissions.trusted else { return }
+        let axApp = AXUIElementCreateApplication(target.pid)
+        AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let axWindow = target.focusedWindow ?? focusedWindow(of: target.pid) ?? mainWindow(of: target.pid) {
+            AXUIElementSetAttributeValue(axWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
+        }
     }
 
     /// 生成读取当前标签页 URL 的 AppleScript（便于测试校验 Safari 与 Chromium 语法差异）。

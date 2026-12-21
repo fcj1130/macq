@@ -500,6 +500,22 @@ func runProbe() {
     expect(afterUseStored.hasSameEditableContent(as: beforeUseDraft), "仅 lastUsedAt 变化不误报未保存修改")
     safeStore.update(beforeUseDraft)
     expect(safeStore.entry(beforeUseDraft.id)?.lastUsedAt != nil, "保存旧草稿不会把刚记录的 lastUsedAt 抹回 nil")
+
+    // 焦点归还判定（.nonactivatingPanel / .accessory 场景）
+    expect(AutoTypeTargetReader.isFocusRestored(targetPID: 1185, frontmostPID: 1185, axFocusedPID: 1185, ownPID: 90022),
+           "前台与 AX 焦点均回到目标进程时判定已就绪")
+    expect(!AutoTypeTargetReader.isFocusRestored(targetPID: 1185, frontmostPID: 1185, axFocusedPID: 90022, ownPID: 90022),
+           "前台虽是目标进程但 AX 焦点仍停在 MacQ 浮层时必须拦截")
+    expect(!AutoTypeTargetReader.isFocusRestored(targetPID: 1185, frontmostPID: 1162, axFocusedPID: 1162, ownPID: 90022),
+           "用户切到其它 app 时不误判为已就绪")
+    expect(AutoTypeTargetReader.isFocusRestored(targetPID: 1185, frontmostPID: 1185, axFocusedPID: nil, ownPID: 90022),
+           "AX 聚焦进程不可读时平滑回落到 frontmost 校验")
+    expect(PasswordPickerWindow.shouldHideAppOnDismiss(policy: .accessory, hasOtherVisibleWindows: false),
+           "主窗口关闭（.accessory）且无其它可见窗口时通过 hide 强制交权")
+    expect(!PasswordPickerWindow.shouldHideAppOnDismiss(policy: .accessory, hasOtherVisibleWindows: true),
+           "存在其它可见用户窗口时不调用 NSApp.hide 误藏窗口")
+    expect(!PasswordPickerWindow.shouldHideAppOnDismiss(policy: .regular, hasOtherVisibleWindows: false),
+           "主窗口打开（.regular）时不调用 NSApp.hide")
 }
 
 MainActor.assumeIsolated { runProbe() }

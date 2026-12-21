@@ -358,40 +358,50 @@ final class MagicPassword: ToggleableTool, PermissionReporting {
         pendingCandidates = []
         noteActivity()
         hidePicker()
-        guard let pid = target?.pid else {
+        guard let target else {
             // 没有目标（热键按下时最前面是我们自己）：把密码复制到剪贴板，避免打到错误窗口
             copySecret(entry.secret)
             store.markUsed(entry.id)
             logger.info("没有可输入的窗口，已复制到剪贴板")
             return false
         }
-        logger.info("自动输入到 pid \(pid, privacy: .public)，来源=\(resolved.source.rawValue, privacy: .public)，序列=\(sequence, privacy: .public)")
+        logger.info("自动输入到 pid \(target.pid, privacy: .public)，来源=\(resolved.source.rawValue, privacy: .public)，序列=\(sequence, privacy: .public)")
         store.markUsed(entry.id)
+        // 主动把激活权和 Key Window 推回目标窗口，并留出短暂回位缓冲再校验开打
+        AutoTypeTargetReader.restoreFocus(to: target)
         let serial = AutoTypeRunner.prepare()
-        Self.waitThenType(events: events, targetPID: pid, attempts: 20, serial: serial)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            Self.waitThenType(events: events, target: target, attempts: 20, serial: serial)
+        }
         return true
     }
 
-    /// 等目标 app 真的回到最前台再敲键（浮层收起、焦点回位之间有几十毫秒）
-    private static func waitThenType(events: [AutoTypeEvent], targetPID: pid_t, attempts: Int, serial: Int) {
+    /// 等目标 app 与窗口真正拿回键盘焦点再敲键（浮层收起、WindowServer 交还 Key Window 之间是异步的）
+    private static func waitThenType(events: [AutoTypeEvent], target: AutoTypeTarget, attempts: Int, serial: Int) {
         guard AutoTypeRunner.isValid(serial) else { return }
         let own = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if front != targetPID {
-            // 等了一秒还没回来就别硬打了：这时候敲下去会打到当前前台的任意窗口
+        let axFocused = AutoTypeTargetReader.focusedApplicationPID()
+        if !AutoTypeTargetReader.isFocusRestored(targetPID: target.pid,
+                                                 frontmostPID: front,
+                                                 axFocusedPID: axFocused,
+                                                 ownPID: own) {
+            // 等了一秒还没回来就别硬打了：这时候敲下去会打到错误窗口或全打空
             guard attempts > 0 else {
-                AutoTypeRunner.logFailure("目标 app 没有回到前台，已放弃自动输入")
+                AutoTypeRunner.logFailure("目标 pid \(target.pid) 没有拿回焦点（front=\(front ?? 0) axFocused=\(axFocused ?? 0)），已放弃自动输入")
                 return
             }
-            if let app = NSRunningApplication(processIdentifier: targetPID), front == own {
-                app.activate()
+            // 仅在仍是我们自己占着前台/系统焦点，或前台已是目标但 Key Window 未回位时才补一次交权；
+            // 若用户中途主动切到了别的 app，绝不强抢焦点。
+            if front == own || front == target.pid || axFocused == own {
+                AutoTypeTargetReader.restoreFocus(to: target)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                waitThenType(events: events, targetPID: targetPID, attempts: attempts - 1, serial: serial)
+                waitThenType(events: events, target: target, attempts: attempts - 1, serial: serial)
             }
             return
         }
-        AutoTypeRunner.run(events: events, targetPID: targetPID, serial: serial)
+        AutoTypeRunner.run(events: events, targetPID: target.pid, serial: serial)
     }
 
     /// 锁定 vault。自动输入是排队在主队列里逐条发的，不清掉会继续往目标窗口敲。

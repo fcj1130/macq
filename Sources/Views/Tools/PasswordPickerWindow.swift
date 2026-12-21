@@ -63,6 +63,9 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
 
     private nonisolated(unsafe) var keyMonitor: Any?
     private var hasPositioned = false
+    /// 在 `.accessory` 模式下调用 `NSApp.hide(nil)` 交还焦点后，稍后静默复位 `isHidden`，
+    /// 避免影响剪贴板 / 魔法搜索等其它浮层下次唤起。
+    private var unhideWorkItem: DispatchWorkItem?
     var onFocusLost: (() -> Void)?
     var onCancel: (() -> Void)?
 
@@ -103,6 +106,11 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
     var windowNumber: Int { window.windowNumber }
 
     func show(phase: Phase) {
+        unhideWorkItem?.cancel()
+        unhideWorkItem = nil
+        if NSApp.isHidden {
+            NSApp.unhideWithoutActivation()
+        }
         state.reset(phase: phase)
         // 解锁框矮一些，候选列表高一些
         let size = phase == .unlock ? NSSize(width: 440, height: 300) : NSSize(width: 460, height: 440)
@@ -129,10 +137,52 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
         // 搜索框/密码框由视图里的 FocusState 通过 presentation 变化拿到焦点
     }
 
-    func hide() {
+    /// 收起选择框。
+    /// `restoreFocus`：主动收起（选好密码 / Esc / 再次按热键）为 true，在 `.accessory` 模式下
+    /// 若无其它可见用户窗口则调 `NSApp.hide(nil)` 强制 WindowServer 立即释放本进程的 Key Window；
+    /// 被动失焦（用户点去了别的 app）传 false，避免干扰用户刚切换的新窗口。
+    func hide(restoreFocus: Bool = true) {
         state.master = ""
         guard window.isVisible else { return }
+        window.makeFirstResponder(nil)
+        window.resignKey()
         window.orderOut(nil)
+
+        if restoreFocus,
+           Self.shouldHideAppOnDismiss(
+               policy: NSApp.activationPolicy(),
+               hasOtherVisibleWindows: hasOtherVisibleUserWindows()
+           ) {
+            NSApp.hide(nil)
+            scheduleUnhideReset()
+        }
+    }
+
+    /// 仅在纯菜单栏模式（.accessory，主窗口已关闭）且屏幕无其它 MacQ 用户窗口时隐藏应用交权。
+    static func shouldHideAppOnDismiss(policy: NSApplication.ActivationPolicy,
+                                       hasOtherVisibleWindows: Bool) -> Bool {
+        policy == .accessory && !hasOtherVisibleWindows
+    }
+
+    private func hasOtherVisibleUserWindows() -> Bool {
+        NSApp.windows.contains { other in
+            other !== window
+                && other.isVisible
+                && other.level != .statusBar
+                && !String(describing: type(of: other)).contains("StatusBar")
+        }
+    }
+
+    private func scheduleUnhideReset() {
+        unhideWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.window.isVisible, NSApp.isHidden else { return }
+                NSApp.unhideWithoutActivation()
+            }
+        }
+        unhideWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -144,7 +194,7 @@ final class PasswordPickerWindow: NSObject, NSWindowDelegate {
         // 延后一拍：菜单跟踪、拖拽、Touch ID 系统认证弹窗都会短暂失焦，那时不该收起浮层
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.window.isKeyWindow, !self.state.busy else { return }
-            self.hide()
+            self.hide(restoreFocus: false)
             self.onFocusLost?()
         }
     }
